@@ -225,6 +225,17 @@ impl InboundChannel for NetworkInboundReceiver {
     }
 }
 
+impl Drop for NetworkInboundReceiver {
+    /// An aborted pipeline drops its receivers without closing them. Their
+    /// queued items would keep the quota a connection's `do_exchange` task waits
+    /// for: that task would never answer again, and the sending node's
+    /// ping-pong task would wait for that answer forever. Closing drops the
+    /// queued items, which returns their quota.
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Compute the byte size of a FlightData for quota accounting.
 pub fn flight_data_size(data: &FlightData) -> usize {
     data.data_body.len()
@@ -461,6 +472,33 @@ mod tests {
         assert_eq!(split[0].app_metadata, items[0].app_metadata);
         assert_eq!(split[0].data_header, items[0].data_header);
         assert_eq!(split[0].data_body, items[0].data_body);
+    }
+
+    #[tokio::test]
+    async fn test_dropped_receiver_releases_blocked_sender() {
+        let channel_set = NetworkInboundChannelSet::new(1);
+        let sender = NetworkInboundSender::new(&channel_set, 16);
+        let schema = Arc::new(databend_common_expression::DataSchema::empty());
+        let receiver = channel_set.create_receiver(0, &schema);
+
+        // Fill the connection quota with an item nobody consumes.
+        sender
+            .add_data(make_item(0, &[0x01], &[], &[0; 16]))
+            .await
+            .unwrap();
+
+        // The next item waits for quota.
+        let mut blocked = Box::pin(sender.add_data(make_item(0, &[0x01], &[], &[0; 16])));
+        assert!(futures::poll!(blocked.as_mut()).is_pending());
+
+        // An aborted pipeline drops its receiver without calling `close`.
+        drop(receiver);
+
+        assert_eq!(
+            futures::poll!(blocked.as_mut()),
+            std::task::Poll::Ready(Err(()))
+        );
+        assert!(channel_set.channels[0].receiver.is_empty());
     }
 
     #[test]
