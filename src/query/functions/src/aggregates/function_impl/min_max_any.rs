@@ -510,6 +510,49 @@ where
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
+        if self.nullable_value {
+            let entry = project_serialized_fields(input.state, 0, 1);
+            let validity = Bitmap::map_all_sets_to_none(
+                databend_common_expression::utils::column_merge_validity(
+                    &entry,
+                    input.filter.cloned(),
+                ),
+            );
+            if validity
+                .as_ref()
+                .is_some_and(|v| v.null_count() == entry.len())
+            {
+                return Ok(());
+            }
+            if let Ok(values) = entry.remove_nullable().downcast::<T>() {
+                return input
+                    .states
+                    .try_for_each_state_value::<MinMaxAnyState<T, CMP_TYPE>, _>(
+                        values.iter(),
+                        validity.as_ref(),
+                        |state, value| state.add(value, &()),
+                    );
+            }
+        } else {
+            let validity = combined_serialized_flag_filter(input.state, input.filter, 0);
+            if validity
+                .as_ref()
+                .is_some_and(|v| v.null_count() == input.state.len())
+            {
+                return Ok(());
+            }
+            let entry = project_serialized_fields(input.state, 1, 2);
+            if let Ok(values) = entry.downcast::<T>() {
+                return input
+                    .states
+                    .try_for_each_state_value::<MinMaxAnyState<T, CMP_TYPE>, _>(
+                        values.iter(),
+                        validity.as_ref(),
+                        |state, value| state.add(value, &()),
+                    );
+            }
+        }
+
         input.try_for_each_state::<MinMaxAnyState<T, CMP_TYPE>>(|state, row| {
             if self.nullable_value {
                 let value = serialized_scalar_at(input.state, row, 0);

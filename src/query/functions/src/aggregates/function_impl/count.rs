@@ -279,12 +279,24 @@ impl AggregateEval for CountEval {
     }
 
     fn serialize(&self, input: SerializeInput<'_>) -> Result<()> {
+        let mut builder =
+            databend_common_expression::types::UInt64Type::downcast_builder(&mut input.builders[0]);
         input.states.for_each_state::<CountState>(None, |state| {
-            input.builders[0].push(ScalarRef::Number(NumberScalar::UInt64(state.count)));
+            builder.push(state.count);
         })
     }
 
     fn merge_serialized(&self, input: MergeSerializedInput<'_>) -> Result<()> {
+        let entry = project_serialized_fields(input.state, 0, 1);
+        if let Ok(counts) = entry.downcast::<databend_common_expression::types::UInt64Type>() {
+            return input.states.for_each_state_value::<CountState, _>(
+                counts.iter(),
+                input.filter,
+                |state, count| {
+                    state.count += count;
+                },
+            );
+        }
         input.for_each_state::<CountState>(|state, row| {
             let ScalarRef::Number(NumberScalar::UInt64(count)) =
                 super::serialized_scalar_at(input.state, row, 0)

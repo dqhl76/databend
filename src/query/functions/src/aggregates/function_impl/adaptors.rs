@@ -202,7 +202,11 @@ fn serialized_field_count(state: &BlockEntry) -> usize {
     }
 }
 
-fn project_serialized_fields(state: &BlockEntry, start: usize, end: usize) -> BlockEntry {
+pub(super) fn project_serialized_fields(
+    state: &BlockEntry,
+    start: usize,
+    end: usize,
+) -> BlockEntry {
     debug_assert!(start < end);
     match state {
         BlockEntry::Column(Column::Tuple(fields)) => {
@@ -249,11 +253,47 @@ pub(crate) fn serialized_binary_at(state: &BlockEntry, row: usize, field: usize)
     }
 }
 
-fn combined_serialized_flag_filter(
+pub(super) fn combined_serialized_flag_filter(
     state: &BlockEntry,
     filter: Option<&Bitmap>,
     field: usize,
 ) -> Option<Bitmap> {
+    let flag_col = match state {
+        BlockEntry::Column(Column::Tuple(fields)) => match &fields[field] {
+            Column::Boolean(bm) => Some(bm),
+            _ => None,
+        },
+        BlockEntry::Column(Column::Boolean(bm)) => {
+            debug_assert_eq!(field, 0);
+            Some(bm)
+        }
+        BlockEntry::Const(Scalar::Tuple(values), _, num_rows) => {
+            return match values[field] {
+                Scalar::Boolean(true) => filter.cloned(),
+                Scalar::Boolean(false) => Some(Bitmap::new_zeroed(*num_rows)),
+                ref other => unreachable!("expected serialized boolean field, got {other:?}"),
+            };
+        }
+        BlockEntry::Const(Scalar::Boolean(value), _, num_rows) => {
+            debug_assert_eq!(field, 0);
+            return if *value {
+                filter.cloned()
+            } else {
+                Some(Bitmap::new_zeroed(*num_rows))
+            };
+        }
+        _ => None,
+    };
+    if let Some(bm) = flag_col {
+        if bm.null_count() == 0 {
+            return filter.cloned();
+        }
+        return Some(match filter {
+            Some(existing) => existing & bm,
+            None => bm.clone(),
+        });
+    }
+
     let mut values = Vec::with_capacity(state.len());
     let mut has_false = false;
     for row in 0..state.len() {
