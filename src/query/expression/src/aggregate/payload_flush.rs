@@ -227,7 +227,36 @@ impl Payload {
         DataBlock::concat(&blocks)
     }
 
-    fn aggregate_flush(&self, state: &mut PayloadFlushState) -> Result<Option<DataBlock>> {
+    fn build_aggregate_block(
+        &self,
+        rows: &[RowPtr],
+        state_places: &[StateAddr],
+    ) -> Result<DataBlock> {
+        let row_count = rows.len();
+        let mut entries = Vec::with_capacity(self.aggrs.len() + self.group_types.len());
+        if let Some(state_layout) = self.row_layout.states_layout.as_ref() {
+            let mut builders = state_layout.serialize_builders(row_count);
+
+            for ((loc, func), builder) in state_layout
+                .states_loc
+                .iter()
+                .zip(self.aggrs.iter())
+                .zip(builders.iter_mut())
+            {
+                let builders = builder.as_tuple_mut().unwrap().as_mut_slice();
+                func.serialize(AggregateStateSet::new(state_places, loc), builders)?;
+            }
+
+            entries.extend(builders.into_iter().map(|builder| builder.build().into()));
+        }
+
+        for col_index in 0..self.group_types.len() {
+            entries.push(self.flush_column(col_index, rows).into());
+        }
+        Ok(DataBlock::new(entries, row_count))
+    }
+
+    pub fn aggregate_flush(&self, state: &mut PayloadFlushState) -> Result<Option<DataBlock>> {
         if !self.flush(state) {
             return Ok(None);
         }
@@ -256,6 +285,63 @@ impl Payload {
 
         entries.extend_from_slice(&state.take_group_columns());
         Ok(Some(DataBlock::new(entries, row_count)))
+    }
+
+    /// Materializes every row of this payload into serialized `DataBlock`s partitioned by
+    /// `radix_bits` bits below bit 48 starting `start_bit` bits down from each row's stored
+    /// group hash, invoking `emit(sub_bucket, block)` with full `BATCH_SIZE` batches wherever
+    /// possible so wide schemas avoid half-sized block amplification.
+    pub fn for_each_partitioned_block(
+        &self,
+        start_bit: u64,
+        radix_bits: u64,
+        mut emit: impl FnMut(usize, DataBlock) -> Result<()>,
+    ) -> Result<()> {
+        if self.len() == 0 {
+            return Ok(());
+        }
+        debug_assert!(start_bit + radix_bits <= 48);
+        let sub_buckets = 1usize << radix_bits;
+        let shift = 48 - start_bit - radix_bits;
+        let mask = (1u64 << radix_bits) - 1;
+        let has_aggrs = !self.aggrs.is_empty();
+
+        let mut sub_rows = (0..sub_buckets)
+            .map(|_| Vec::with_capacity(BATCH_SIZE))
+            .collect::<Vec<_>>();
+        let mut sub_places = (0..sub_buckets)
+            .map(|_| Vec::with_capacity(if has_aggrs { BATCH_SIZE } else { 0 }))
+            .collect::<Vec<_>>();
+
+        for page in &self.pages {
+            for idx in 0..page.rows {
+                let row_ptr = self.data_ptr(page, idx);
+                let sub = if radix_bits == 0 {
+                    0
+                } else {
+                    let hash = row_ptr.hash(&self.row_layout);
+                    ((hash >> shift) & mask) as usize
+                };
+                sub_rows[sub].push(row_ptr);
+                if has_aggrs {
+                    sub_places[sub].push(row_ptr.state_addr(&self.row_layout));
+                }
+                if sub_rows[sub].len() == BATCH_SIZE {
+                    let block = self.build_aggregate_block(&sub_rows[sub], &sub_places[sub])?;
+                    sub_rows[sub].clear();
+                    sub_places[sub].clear();
+                    emit(sub, block)?;
+                }
+            }
+        }
+
+        for (sub, (rows, places)) in sub_rows.into_iter().zip(sub_places).enumerate() {
+            if !rows.is_empty() {
+                let block = self.build_aggregate_block(&rows, &places)?;
+                emit(sub, block)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn flush(&self, flush_state: &mut PayloadFlushState) -> bool {

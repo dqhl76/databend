@@ -199,6 +199,8 @@ pub(super) struct RowIds {
     pages: Vec<Cell<*const u8>>,
     /// The numbered pages.
     numbered: usize,
+    /// Page numbers freed when a partition is taken out, reused before allocating new numbers.
+    free_pages: Vec<u32>,
     /// The page numbers of the pages of each partition, in their order in the partition.
     partition_pages: Vec<Vec<u32>>,
     layout: IdLayout,
@@ -220,6 +222,7 @@ impl RowIds {
         RowIds {
             pages: vec![],
             numbered: 0,
+            free_pages: vec![],
             partition_pages: vec![vec![]; partition_count],
             layout: IdLayout {
                 row_bits,
@@ -273,10 +276,25 @@ impl RowIds {
         }
     }
 
+    /// The number of page table slots needed if `add_pages` new pages are opened.
+    pub(super) fn pages_after_adding(&self, add_pages: usize) -> usize {
+        self.numbered + add_pages.saturating_sub(self.free_pages.len())
+    }
+
+    /// Release all page numbers belonging to `partition` back to the freelist.
+    pub(super) fn release_partition(&mut self, partition: usize) {
+        for page_num in self.partition_pages[partition].drain(..) {
+            #[cfg(debug_assertions)]
+            self.pages[page_num as usize].set(std::ptr::null());
+            self.free_pages.push(page_num);
+        }
+    }
+
     /// Number the pages again from 0, partition by partition.
     pub(super) fn renumber<'a>(&mut self, partitions: impl Iterator<Item = &'a [Page]> + Clone) {
         self.reserve_pages(partitions.clone().map(<[Page]>::len).sum());
         self.numbered = 0;
+        self.free_pages.clear();
         self.partition_pages.iter_mut().for_each(Vec::clear);
         let mut numbering = self.numbering();
         for (partition, pages) in partitions.enumerate() {
@@ -311,6 +329,7 @@ impl RowIds {
         let numbering = PageNumbering {
             pages: &self.pages,
             numbered: &mut self.numbered,
+            free_pages: &mut self.free_pages,
             partition_pages: &mut self.partition_pages,
             row_bits: self.layout.row_bits,
         };
@@ -326,6 +345,7 @@ impl RowIds {
 pub(in crate::aggregate) struct PageNumbering<'a> {
     pages: &'a [Cell<*const u8>],
     numbered: &'a mut usize,
+    free_pages: &'a mut Vec<u32>,
     partition_pages: &'a mut [Vec<u32>],
     row_bits: u32,
 }
@@ -338,9 +358,16 @@ impl PageNumbering<'_> {
         let numbers = &mut self.partition_pages[partition];
         while numbers.len() <= page {
             // Out of the reserved entries panics: a probe must not move the table.
-            self.pages[*self.numbered].set(pages[numbers.len()].base());
-            numbers.push(*self.numbered as u32);
-            *self.numbered += 1;
+            let page_num = match self.free_pages.pop() {
+                Some(num) => num as usize,
+                None => {
+                    let num = *self.numbered;
+                    *self.numbered += 1;
+                    num
+                }
+            };
+            self.pages[page_num].set(pages[numbers.len()].base());
+            numbers.push(page_num as u32);
         }
         debug_assert_eq!(self.pages[numbers[page] as usize].get(), pages[page].base());
         (numbers[page] as u64) << self.row_bits

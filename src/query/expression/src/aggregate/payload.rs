@@ -575,8 +575,13 @@ impl Payload {
     }
 
     fn empty_like(&self) -> Payload {
+        self.empty_on(self.arena.clone())
+    }
+
+    /// An empty payload with the layout and page size of this one, on `arena`.
+    pub(super) fn empty_on(&self, arena: Arc<Bump>) -> Payload {
         let mut payload = Payload::new(
-            self.arena.clone(),
+            arena,
             self.group_types.clone(),
             self.aggrs.clone(),
             self.row_layout.states_layout.clone(),

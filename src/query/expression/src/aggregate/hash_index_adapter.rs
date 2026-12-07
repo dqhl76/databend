@@ -84,3 +84,58 @@ impl<'a> TableAdapter for AdapterImpl<'a> {
         }
     }
 }
+
+/// Adapter scoped to a single partition of a `PartitionedPayload`, used when each partition
+/// maintains its own `HashIndex`.
+pub(super) struct PartitionAdapterImpl<'a> {
+    pub payload: &'a mut PartitionedPayload,
+    pub partition: usize,
+    pub groups: GroupRows<'a>,
+    pub source_states: Option<&'a [StateAddr; BATCH_SIZE]>,
+}
+
+impl<'a> TableAdapter for PartitionAdapterImpl<'a> {
+    fn append_rows(&mut self, state: &mut ProbeState, count: usize) {
+        if self.source_states.is_some() {
+            for row in &state.empty_vector[..count] {
+                state.new_groups[*row] = true;
+            }
+        }
+        self.payload.append_partition_rows(
+            self.partition,
+            state,
+            count,
+            self.groups,
+            self.source_states,
+        );
+    }
+
+    fn begin_rows(&mut self, row_count: usize) {
+        self.payload.begin_partition_rows(self.partition, row_count);
+    }
+
+    #[inline]
+    fn rows(&mut self) -> (RowDecoder<'_>, RowReserver<'_>) {
+        self.payload.rows()
+    }
+
+    fn compare(&mut self, state: &mut ProbeState, need_compare_count: usize) -> usize {
+        let compare = CompareState {
+            address: &state.addresses,
+            compare: &mut state.group_compare_vector,
+            no_matched: &mut state.no_match_vector,
+        };
+        let counts = (need_compare_count, 0);
+        match self.groups {
+            GroupRows::Columns(columns) => {
+                compare.row_match_entries(columns, &self.payload.row_layout, counts)
+            }
+            GroupRows::Rows(rows) => compare.row_match_rows(
+                rows,
+                &self.payload.group_types,
+                &self.payload.row_layout,
+                counts,
+            ),
+        }
+    }
+}

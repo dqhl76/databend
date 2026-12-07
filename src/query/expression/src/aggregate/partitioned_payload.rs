@@ -234,16 +234,32 @@ impl PartitionedPayload {
         }
     }
 
+    /// The partition a group of hash `hash` belongs to.
+    #[inline]
+    pub(super) fn partition_index(&self, hash: u64) -> usize {
+        self.partition_mask.index(hash)
+    }
+
     /// The pages after `new_rows` more rows, however they spread over the partitions: each
     /// partition may open one more page than its rows fill.
     fn pages_after(&self, new_rows: usize) -> usize {
+        let add_pages = new_rows.div_ceil(self.payloads[0].row_per_page) + self.payloads.len();
         let pages = self.payloads.iter().map(|p| p.pages.len()).sum::<usize>();
-        pages + new_rows.div_ceil(self.payloads[0].row_per_page) + self.payloads.len()
+        self.row_ids
+            .pages_after_adding(add_pages)
+            .max(pages + add_pages)
     }
 
     /// The largest id a row may take after `new_rows` more rows.
     pub(super) fn max_row_id(&self, new_rows: usize) -> u64 {
         self.row_ids.max_row_id(self.pages_after(new_rows))
+    }
+
+    /// The largest id a row may take after `new_rows` more rows in `partition`.
+    pub(super) fn max_row_id_for_partition(&self, partition: usize, new_rows: usize) -> u64 {
+        let add_pages = new_rows.div_ceil(self.payloads[partition].row_per_page) + 1;
+        self.row_ids
+            .max_row_id(self.row_ids.pages_after_adding(add_pages))
     }
 
     /// Number the pages again from 0, for an index rebuilt from the rows.
@@ -348,6 +364,73 @@ impl PartitionedPayload {
                 }
             }
         }
+    }
+
+    /// Start reserving rows for a probe of `row_count` rows in a single `partition`.
+    pub(super) fn begin_partition_rows(&mut self, partition: usize, row_count: usize) {
+        let add_pages = row_count.div_ceil(self.payloads[partition].row_per_page) + 1;
+        self.row_ids
+            .reserve_pages(self.row_ids.pages_after_adding(add_pages));
+        let mut numbering = self.row_ids.numbering();
+        self.cursors[partition] =
+            self.payloads[partition].current_cursor(&mut numbering, partition);
+    }
+
+    /// Write the rows reserved in `partition` for the first `new_group_rows` of `state.empty_vector`.
+    pub(super) fn append_partition_rows(
+        &mut self,
+        partition: usize,
+        state: &mut ProbeState,
+        new_group_rows: usize,
+        groups: GroupRows,
+        source_states: Option<&[StateAddr; BATCH_SIZE]>,
+    ) {
+        let payload = &mut self.payloads[partition];
+        payload.commit_cursor(&self.cursors[partition]);
+        payload.write_rows(
+            &state.empty_vector[..new_group_rows],
+            &state.group_hashes,
+            &mut state.addresses,
+            &mut state.page_index,
+            groups,
+            source_states,
+        );
+    }
+
+    /// Whether each partition has an arena of its own.
+    fn has_partition_arenas(&self) -> bool {
+        self.arenas.len() == self.payloads.len()
+    }
+
+    /// Takes the rows of `partition` and leaves it empty, on a new arena if it has its own,
+    /// so that dropping the rows taken frees their states. Releases the partition's page numbers
+    /// back to the freelist so other partitions' row ids stay valid without renumbering.
+    pub(super) fn take_partition(&mut self, partition: usize) -> Payload {
+        let arena = match self.has_partition_arenas() {
+            true => {
+                let arena = Arc::new(Bump::new());
+                self.arenas[partition] = arena.clone();
+                arena
+            }
+            false => self.payloads[partition].arena.clone(),
+        };
+        let empty = self.payloads[partition].empty_on(arena);
+        self.cursors[partition] = RowCursor::EMPTY;
+        self.row_ids.release_partition(partition);
+        std::mem::replace(&mut self.payloads[partition], empty)
+    }
+
+    /// The bytes held by the rows of each partition, and by its arena if it has its own.
+    pub fn partition_bytes(&self) -> Vec<usize> {
+        let partition_arenas = self.has_partition_arenas();
+        self.payloads
+            .iter()
+            .enumerate()
+            .map(|(partition, payload)| match partition_arenas {
+                true => payload.memory_size() + self.arenas[partition].allocated_bytes(),
+                false => payload.memory_size(),
+            })
+            .collect()
     }
 
     #[inline]

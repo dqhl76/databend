@@ -1,0 +1,111 @@
+# Memory pressure spills only the buckets of the final aggregate that it takes, the largest
+# first. A spilled bucket aggregates in memory again once the pressure is gone: at the end its
+# groups in memory are spilled too and merge with their spilled states, while the buckets that
+# never spilled are output from memory. Each group must be output once, with all its rows.
+#
+# 1,000,000 groups: the first 250,000 occur twice, the others once. The groups that occur again
+# come after all the groups, so that they reach the buckets that spilled. The query memory
+# limits are below the peak of the final hash table, but not so far below it that every bucket
+# spills: the queries check the result whichever buckets spill.
+
+statement ok
+SET max_threads = 1;
+
+statement ok
+SET max_block_size = 65536;
+
+statement ok
+SET query_out_of_memory_behavior = 'spilling';
+
+# Spill blocks are small: the spilled buckets are written to files and restored by tasks.
+statement ok
+SET max_block_bytes = 1024 * 1024;
+
+statement ok
+SET max_query_memory_usage = 72 * 1024 * 1024;
+
+query III
+SELECT count(), sum(c),
+       count_if(c != if(k < 250000, 2, 1)
+                OR s != 2 * k + if(k < 250000, 1000000, -k)
+                OR lo != k OR hi != k + if(k < 250000, 1000000, 0))
+FROM (
+    SELECT number % 1000000 AS k, count() AS c, sum(number) AS s,
+           min(number) AS lo, max(number) AS hi
+    FROM numbers(1250000)
+    GROUP BY k
+);
+----
+1000000 1250000 0
+
+# String keys and states that own memory: spilling a bucket frees its arena and its states.
+statement ok
+SET max_query_memory_usage = 96 * 1024 * 1024;
+
+query III
+SELECT count(), sum(c), count_if(c != if(lo < 250000, 2, 1) OR d != c OR lo != k::UInt64)
+FROM (
+    SELECT (number % 1000000)::String AS k, count() AS c,
+           count(DISTINCT number) AS d, min(number) AS lo
+    FROM numbers(1250000)
+    GROUP BY k
+);
+----
+1000000 1250000 0
+
+# Spill blocks are large: the spilled buckets stay in the buffers of the spiller, and are
+# merged and output after the buckets that never spilled, without files.
+statement ok
+SET max_block_bytes = 50 * 1024 * 1024;
+
+statement ok
+SET max_query_memory_usage = 72 * 1024 * 1024;
+
+query III
+SELECT count(), sum(c),
+       count_if(c != if(k < 250000, 2, 1)
+                OR s != 2 * k + if(k < 250000, 1000000, -k)
+                OR lo != k OR hi != k + if(k < 250000, 1000000, 0))
+FROM (
+    SELECT number % 1000000 AS k, count() AS c, sum(number) AS s,
+           min(number) AS lo, max(number) AS hi
+    FROM numbers(1250000)
+    GROUP BY k
+);
+----
+1000000 1250000 0
+
+# A lower limit, and every group in four passes: the buckets spill at the input, then again
+# when their tasks restore them at the next depth, where some buckets stay in memory.
+statement ok
+SET max_block_bytes = 1024 * 1024;
+
+statement ok
+SET max_query_memory_usage = 24 * 1024 * 1024;
+
+query III
+SELECT count(), sum(c),
+       count_if(c != 4 OR s != 4 * k + 6 * 1000000 OR lo != k OR hi != k + 3 * 1000000)
+FROM (
+    SELECT number % 1000000 AS k, count() AS c, sum(number) AS s,
+           min(number) AS lo, max(number) AS hi
+    FROM numbers(4000000)
+    GROUP BY k
+);
+----
+1000000 4000000 0
+
+statement ok
+UNSET max_query_memory_usage;
+
+statement ok
+UNSET max_block_bytes;
+
+statement ok
+UNSET query_out_of_memory_behavior;
+
+statement ok
+UNSET max_block_size;
+
+statement ok
+UNSET max_threads;
