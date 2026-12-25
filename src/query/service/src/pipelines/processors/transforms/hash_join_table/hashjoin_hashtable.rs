@@ -15,6 +15,7 @@
 use std::intrinsics::prefetch_read_data;
 use std::intrinsics::prefetch_write_data;
 use std::marker::PhantomData;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -83,49 +84,86 @@ pub(crate) fn should_prefetch(bucket_count: usize) -> bool {
     bucket_count >= PREFETCH_MIN_BYTES / size_of::<u64>()
 }
 
-/// Prefetch the bucket of `hash` to write it.
-#[inline(always)]
-fn prefetch_bucket(buckets: *const AtomicU64, hash_shift: usize, hash: u64) {
-    prefetch_write_data::<_, 3>(buckets.wrapping_add((hash >> hash_shift) as usize));
+const PAGE_BITS: usize = 12;
+
+/// The pages of a large bucket array that builders have already written to.
+///
+/// The array comes zeroed from the OS. Loading a bucket of an untouched page maps the shared
+/// zero page, and the write after it faults again and flushes the TLBs of all threads. So
+/// builders write to a page before they first load from it.
+pub(crate) struct TouchedPages(Box<[AtomicU8]>);
+
+impl TouchedPages {
+    pub(super) fn new(bucket_count: usize) -> Self {
+        let pages = match should_prefetch(bucket_count) {
+            // The array may start in the middle of a page.
+            true => ((bucket_count * size_of::<u64>()) >> PAGE_BITS) + 1,
+            false => 0,
+        };
+        TouchedPages((0..pages).map(|_| AtomicU8::new(0)).collect())
+    }
 }
 
 /// Hash each build key once, ahead of its atomic bucket update. A ring keeps the hashes
 /// in input order without allocating a second buffer proportional to the block size.
-pub(crate) struct BucketPrefetcher<I> {
+pub(crate) struct BucketPrefetcher<'a, I> {
     ahead: I,
     hashes: [u64; PREFETCH_DISTANCE],
     next: usize,
     // Other builders update these buckets concurrently. Never borrow them as a &[u64].
     buckets: *const AtomicU64,
     hash_shift: usize,
-    prefetch: bool,
+    touched: &'a TouchedPages,
 }
 
-impl<I: Iterator<Item = u64>> BucketPrefetcher<I> {
-    pub(super) fn new(
+impl<'a, I: Iterator<Item = u64>> BucketPrefetcher<'a, I> {
+    /// # Safety
+    /// `buckets` must point to the buckets that `hash_shift` and `touched` were computed for,
+    /// and must stay valid for `'a`.
+    pub(super) unsafe fn new(
         buckets: *const AtomicU64,
         hash_shift: usize,
-        bucket_count: usize,
-        mut ahead: I,
+        touched: &'a TouchedPages,
+        ahead: I,
     ) -> Self {
-        let prefetch = should_prefetch(bucket_count);
-        let mut hashes = [0; PREFETCH_DISTANCE];
-        for hash in hashes.iter_mut() {
-            let Some(next) = ahead.next() else {
-                break;
-            };
-            *hash = next;
-            if prefetch {
-                prefetch_bucket(buckets, hash_shift, next);
-            }
-        }
-        BucketPrefetcher {
+        let mut prefetcher = BucketPrefetcher {
             ahead,
-            hashes,
+            hashes: [0; PREFETCH_DISTANCE],
             next: 0,
             buckets,
             hash_shift,
-            prefetch,
+            touched,
+        };
+        for slot in 0..PREFETCH_DISTANCE {
+            let Some(hash) = prefetcher.ahead.next() else {
+                break;
+            };
+            prefetcher.hashes[slot] = hash;
+            prefetcher.prefetch(hash);
+        }
+        prefetcher
+    }
+
+    /// Prefetch the bucket of `hash` to write it, unless the table is small.
+    #[inline(always)]
+    fn prefetch(&self, hash: u64) {
+        if self.touched.0.is_empty() {
+            return;
+        }
+        let bucket = self
+            .buckets
+            .wrapping_add((hash >> self.hash_shift) as usize);
+        let page = (bucket as usize >> PAGE_BITS) - (self.buckets as usize >> PAGE_BITS);
+        let touched = &self.touched.0[page];
+        if touched.load(Ordering::Relaxed) == 0 {
+            // Writes 0 over 0, or leaves the bucket as it is.
+            // # Safety
+            // The hash is shifted to an index less than the bucket count.
+            let _ =
+                unsafe { (*bucket).compare_exchange(0, 0, Ordering::Relaxed, Ordering::Relaxed) };
+            touched.store(1, Ordering::Relaxed);
+        } else {
+            prefetch_write_data::<_, 3>(bucket);
         }
     }
 
@@ -137,9 +175,7 @@ impl<I: Iterator<Item = u64>> BucketPrefetcher<I> {
         let hash = self.hashes[slot];
         if let Some(ahead) = self.ahead.next() {
             self.hashes[slot] = ahead;
-            if self.prefetch {
-                prefetch_bucket(self.buckets, self.hash_shift, ahead);
-            }
+            self.prefetch(ahead);
         }
         hash
     }
@@ -166,6 +202,7 @@ pub struct HashJoinHashTable<K: HashtableKeyable, const UNIQUE: bool = false> {
     pub(crate) pointers: Box<[u64]>,
     pub(crate) atomic_pointers: *mut AtomicU64,
     pub(crate) hash_shift: usize,
+    touched: TouchedPages,
     pub(crate) phantom: PhantomData<K>,
 }
 
@@ -180,6 +217,7 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashTable<K, UNIQUE> {
             pointers: unsafe { Box::new_zeroed_slice(capacity).assume_init() },
             atomic_pointers: std::ptr::null_mut(),
             hash_shift: (hash_bits() - capacity.trailing_zeros()) as usize,
+            touched: TouchedPages::new(capacity),
             phantom: PhantomData,
         };
         hashtable.atomic_pointers = unsafe {
@@ -192,13 +230,12 @@ impl<K: HashtableKeyable, const UNIQUE: bool> HashJoinHashTable<K, UNIQUE> {
     pub(crate) fn bucket_prefetcher<I: Iterator<Item = u64>>(
         &self,
         ahead: I,
-    ) -> BucketPrefetcher<I> {
-        BucketPrefetcher::new(
-            self.atomic_pointers,
-            self.hash_shift,
-            self.pointers.len(),
-            ahead,
-        )
+    ) -> BucketPrefetcher<'_, I> {
+        // # Safety
+        // All arguments belong to this table, which the prefetcher borrows.
+        unsafe {
+            BucketPrefetcher::new(self.atomic_pointers, self.hash_shift, &self.touched, ahead)
+        }
     }
 
     /// # Safety
@@ -418,6 +455,53 @@ mod tests {
                     assert_eq!(ring.next_hash(), expected);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn concurrent_build_keeps_every_entry() {
+        const THREADS: u64 = 4;
+        // Large enough to touch pages; every key is inserted once by each thread.
+        let keys = (PREFETCH_MIN_BYTES / size_of::<u64>()) as u64;
+        let table = HashJoinHashTable::<u64>::with_build_row_num((keys * THREADS) as usize);
+        assert!(!table.touched.0.is_empty());
+
+        let mut arenas = (0..THREADS as u32)
+            .map(|chunk_index| {
+                (0..keys)
+                    .map(|key| RawEntry {
+                        row_ptr: RowPtr {
+                            chunk_index,
+                            row_index: key as u32,
+                        },
+                        key,
+                        next: 0,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            for arena in &mut arenas {
+                let table = &table;
+                scope.spawn(move || {
+                    let mut hashes = table.bucket_prefetcher((0..keys).map(|key| key.hash()));
+                    for entry in arena.iter_mut() {
+                        unsafe { table.insert_hashed(hashes.next_hash(), entry) };
+                    }
+                });
+            }
+        });
+
+        for key in 0..keys {
+            let mut ptr =
+                remove_header_tag(table.pointers[(key.hash() >> table.hash_shift) as usize]);
+            let mut found = 0;
+            while ptr != 0 {
+                let entry = unsafe { &*(ptr as *const RawEntry<u64>) };
+                found += (entry.key == key) as u64;
+                ptr = entry.next;
+            }
+            assert_eq!(found, THREADS);
         }
     }
 }

@@ -21,6 +21,7 @@ use databend_common_hashtable::RowPtr;
 
 use super::HashJoinHashtableLike;
 use super::hashjoin_hashtable::BucketPrefetcher;
+use super::hashjoin_hashtable::TouchedPages;
 use super::hashjoin_hashtable::combine_header;
 use super::hashjoin_hashtable::early_filtering;
 use super::hashjoin_hashtable::hash_bits;
@@ -40,6 +41,7 @@ pub struct HashJoinStringHashTable<const UNIQUE: bool = false> {
     pub(crate) pointers: Box<[u64]>,
     pub(crate) atomic_pointers: *mut AtomicU64,
     pub(crate) hash_shift: usize,
+    touched: TouchedPages,
 }
 
 unsafe impl<const UNIQUE: bool> Send for HashJoinStringHashTable<UNIQUE> {}
@@ -53,6 +55,7 @@ impl<const UNIQUE: bool> HashJoinStringHashTable<UNIQUE> {
             pointers: unsafe { Box::new_zeroed_slice(capacity).assume_init() },
             atomic_pointers: std::ptr::null_mut(),
             hash_shift: (hash_bits() - capacity.trailing_zeros()) as usize,
+            touched: TouchedPages::new(capacity),
         };
         hashtable.atomic_pointers = unsafe {
             std::mem::transmute::<*mut u64, *mut AtomicU64>(hashtable.pointers.as_mut_ptr())
@@ -64,13 +67,12 @@ impl<const UNIQUE: bool> HashJoinStringHashTable<UNIQUE> {
     pub(crate) fn bucket_prefetcher<I: Iterator<Item = u64>>(
         &self,
         ahead: I,
-    ) -> BucketPrefetcher<I> {
-        BucketPrefetcher::new(
-            self.atomic_pointers,
-            self.hash_shift,
-            self.pointers.len(),
-            ahead,
-        )
+    ) -> BucketPrefetcher<'_, I> {
+        // # Safety
+        // All arguments belong to this table, which the prefetcher borrows.
+        unsafe {
+            BucketPrefetcher::new(self.atomic_pointers, self.hash_shift, &self.touched, ahead)
+        }
     }
 
     /// # Safety
