@@ -40,6 +40,7 @@ use databend_common_expression::types::DateType;
 use databend_common_expression::types::NullableType;
 use databend_common_expression::types::Number;
 use databend_common_expression::types::NumberColumn;
+use databend_common_expression::types::NumberColumnBuilder;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::NumberType;
@@ -555,12 +556,7 @@ impl TransformWindow {
                 let builder = &mut self.blocks[self.current_row.block - self.first_block].builder;
                 agg.merge_result(builder)?;
             }
-            WindowFunctionImpl::RowNumber => {
-                let builder = &mut self.blocks[self.current_row.block - self.first_block].builder;
-                builder.push(ScalarRef::Number(NumberScalar::UInt64(
-                    self.current_row_in_partition as u64,
-                )));
-            }
+            WindowFunctionImpl::RowNumber => unreachable!("filled by fill_row_numbers"),
             WindowFunctionImpl::Rank => {
                 let builder = &mut self.blocks[self.current_row.block - self.first_block].builder;
                 builder.push(ScalarRef::Number(NumberScalar::UInt64(
@@ -1016,6 +1012,36 @@ impl TransformWindow {
         }
     }
 
+    /// Row numbers depend on neither the frame nor the peers, so number all known
+    /// rows of the partition at once.
+    fn fill_row_numbers(&mut self) {
+        while self.current_row < self.partition_end {
+            let RowPtr { block, row } = self.current_row;
+            let block_rows = self.block_rows(&self.current_row);
+            let end = if block == self.partition_end.block {
+                self.partition_end.row
+            } else {
+                block_rows
+            };
+
+            let first = self.current_row_in_partition as u64;
+            let builder = &mut self.blocks[block - self.first_block].builder;
+            let ColumnBuilder::Number(NumberColumnBuilder::UInt64(builder)) = builder else {
+                unreachable!("row_number() returns UInt64")
+            };
+            builder.extend(first..first + (end - row) as u64);
+
+            self.current_row_in_partition += end - row;
+            // `advance_partition` compares the next rows with this one.
+            self.peer_group_start = RowPtr::new(block, end - 1);
+            self.current_row = if end == block_rows {
+                RowPtr::new(block + 1, 0)
+            } else {
+                RowPtr::new(block, end)
+            };
+        }
+    }
+
     /// When adding a [`DataBlock`], we compute the aggregations to the end.
     ///
     /// For each row in the input block,
@@ -1053,6 +1079,10 @@ impl TransformWindow {
                     true
                 }
             });
+
+            if matches!(self.func, WindowFunctionImpl::RowNumber) {
+                self.fill_row_numbers();
+            }
 
             while self.current_row < self.partition_end {
                 if !self.are_peers(&self.peer_group_start, &self.current_row, false) {
