@@ -47,6 +47,7 @@ use super::sort_spill_regroup::regroup_min_interval_groups;
 use crate::MemorySettings;
 use crate::traits::SortSpiller;
 use crate::traits::SpillReader;
+use crate::traits::SpilledBlock;
 
 pub struct SortSpill<A: SortAlgorithm, S: SortSpiller> {
     base: Base<S>,
@@ -731,7 +732,7 @@ impl<A: SortAlgorithm, S: SortSpiller> fmt::Debug for FmtMemoryUsage<'_, A, S> {
 pub struct SpillableBlock {
     data: Option<DataBlock>,
     rows: usize,
-    location: Option<String>,
+    location: Option<SpilledBlock>,
     pub(super) domain: Column,
     processed: usize,
 }
@@ -828,7 +829,7 @@ struct BoundBlockStream<R: Rows, S: SortSpiller> {
     spiller: S,
     order_col_rebuilder: Option<OrderColRebuilder>,
     prefetch: usize,
-    fetch: HashMap<String, S::Reader>,
+    fetch: HashMap<SpilledBlock, S::Reader>,
     _r: PhantomData<R>,
 }
 
@@ -2120,13 +2121,14 @@ mod tests {
     impl SortSpiller for MockSpiller {
         type Reader = DataBlock;
 
-        fn spill(&self, data_block: DataBlock) -> Result<String> {
+        fn spill(&self, data_block: DataBlock) -> Result<SpilledBlock> {
             let name = GlobalUniq::unique();
             self.map.lock().unwrap().insert(name.clone(), data_block);
-            Ok(name)
+            Ok(SpilledBlock::new(name))
         }
 
-        fn reader(&self, location: &str) -> Result<Self::Reader> {
+        fn reader(&self, block: &SpilledBlock) -> Result<Self::Reader> {
+            let location = block.downcast_ref::<String>().unwrap();
             Ok(self.map.lock().unwrap().get(location).unwrap().clone())
         }
 

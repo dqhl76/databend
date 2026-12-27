@@ -42,6 +42,7 @@ use databend_query::pipelines::PipelineBuilder;
 use databend_query::pipelines::executor::ExecutorSettings;
 use databend_query::pipelines::executor::PipelinePullingExecutor;
 use databend_query::sessions::TableContextSettings;
+use databend_query::sessions::TableContextSpillProgress;
 use databend_query::test_kits::TestFixture;
 use futures_util::TryStreamExt;
 
@@ -484,9 +485,9 @@ async fn test_cross_join_sql_replay_and_early_limit() -> anyhow::Result<()> {
                     assert_eq!(rows(&blocks), rows(&[expected]));
                 }
                 assert_eq!(ctx.get_settings().get_max_threads()?, threads);
-                let progress = ctx.get_total_spill_progress();
-                assert!(progress.file_nums >= 2, "expected both sides to spill");
-                assert!(progress.bytes > 0);
+                let spilled = ctx.get_join_spill_progress_value();
+                assert_eq!(spilled.rows, 31 + 37, "expected both sides to spill");
+                assert!(ctx.get_total_spill_progress().bytes > 0);
             }
         }
     }

@@ -14,29 +14,22 @@
 
 use std::sync::Arc;
 
-use databend_base::uniq_id::GlobalUniq;
 use databend_common_catalog::runtime_filter_info::RuntimeTopNBoundary;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::processors::AccumulatingTransform;
 use databend_common_pipeline_transforms::sorts::core::RowConverter;
 use databend_common_pipeline_transforms::sorts::core::Rows;
-use databend_common_pipeline_transforms::traits::Location;
-use databend_common_storage::DataOperator;
 use databend_common_storages_fuse::operations::read::top_n_boundary_cache::insert_top_n_boundary;
-use databend_common_storages_parquet::ReadSettings;
 
-use super::SpilledCandidates;
 use super::TopNCandidates;
 use super::split_block;
 use crate::sessions::QueryContext;
-use crate::spillers::Layout;
-use crate::spillers::SpillAdapter;
-use crate::spillers::SpillTarget;
-use crate::spillers::SpillsBufferPool;
+use crate::spillers::ReadOptions;
+use crate::spillers::SpillStore;
+use crate::spillers::SpilledChunk;
 
 /// The partial stage of TopN.
 ///
@@ -46,8 +39,8 @@ use crate::spillers::SpillsBufferPool;
 /// taken directly from a supported source sort column.
 ///
 /// Spilling is synchronous: when memory pressure is detected after sifting a
-/// block, the consolidated candidates are written out as one sorted candidate
-/// file and restored (re-sifted) at the end of input. The boundary is kept
+/// block, the consolidated candidates are written out as one sorted chunk
+/// and restored (re-sifted) at the end of input. The boundary is kept
 /// across spills, so filtering remains effective while the in-memory
 /// candidates are empty.
 pub struct TransformPartialTopN<R: Rows> {
@@ -59,12 +52,8 @@ pub struct TransformPartialTopN<R: Rows> {
     max_block_size: usize,
 
     memory_settings: MemorySettings,
-    spill_schema: DataSchemaRef,
-    location_prefix: String,
-    writer_pool_bytes: usize,
-    read_settings: ReadSettings,
-    spilled: Vec<SpilledCandidates>,
-    ctx: Arc<QueryContext>,
+    store: SpillStore,
+    spilled: Vec<SpilledChunk>,
     /// The runtime TopN boundary shared with the input scans, and the payload
     /// offset of the first source sort column, from which boundary values are
     /// published.
@@ -83,9 +72,6 @@ impl<R: Rows> TransformPartialTopN<R> {
         sort_row_offset: usize,
         max_block_size: usize,
         memory_settings: MemorySettings,
-        spill_schema: DataSchemaRef,
-        writer_pool_bytes: usize,
-        read_settings: ReadSettings,
         runtime_top_n_filter: Option<(usize, Arc<RuntimeTopNBoundary>)>,
         boundary_cache_key: Option<String>,
     ) -> Self {
@@ -95,12 +81,8 @@ impl<R: Rows> TransformPartialTopN<R> {
             sort_row_offset,
             max_block_size,
             memory_settings,
-            spill_schema,
-            location_prefix: ctx.query_id_spill_prefix(),
-            writer_pool_bytes,
-            read_settings,
+            store: ctx.spill_store(),
             spilled: vec![],
-            ctx,
             runtime_top_n_filter,
             boundary_cache_key,
         }
@@ -138,7 +120,7 @@ impl<R: Rows> TransformPartialTopN<R> {
         }
     }
 
-    /// Write the consolidated candidates out as one sorted candidate file and
+    /// Write the consolidated candidates out as one sorted chunk and
     /// release the memory. The boundary survives in the candidate set.
     fn spill_candidates(&mut self) -> Result<()> {
         let Some((block, _)) = self.candidates.finish() else {
@@ -148,57 +130,31 @@ impl<R: Rows> TransformPartialTopN<R> {
             return Ok(());
         }
 
-        let data_operator = DataOperator::instance();
-        let target = SpillTarget::from_storage_params(data_operator.spill_params());
-        let operator = data_operator.spill_operator();
-        let buffer_pool = SpillsBufferPool::instance();
-
-        let path = format!("{}/{}", self.location_prefix, GlobalUniq::unique());
-        let mut writer =
-            buffer_pool.writer(operator, path.clone(), self.writer_pool_bytes, target)?;
-        writer.write(block.consume_convert_to_full())?;
-        let (written, row_groups) = writer.close()?;
-
-        self.ctx
-            .add_spill_file(Location::Remote(path.clone()), Layout::Parquet, written);
-
-        if !row_groups.is_empty() {
-            self.spilled.push(SpilledCandidates { path, row_groups });
-        }
+        let chunk = self.store.write(vec![block.consume_convert_to_full()])?;
+        self.spilled.push(chunk);
         Ok(())
     }
 
-    /// Restore spilled candidate files one by one and sift them back into the
-    /// candidate set. Blocks read back are slices of a sorted candidate file,
-    /// so the sorted admission path applies. No spilling happens here: the
-    /// in-memory footprint stays bounded by the candidate capacity.
+    /// Sift the spilled candidates back into the candidate set. Each chunk is
+    /// sorted, so the sorted admission path applies. No spilling happens here:
+    /// the in-memory footprint stays bounded by the candidate capacity.
     fn restore_spilled_candidates(&mut self) -> Result<()> {
         if self.spilled.is_empty() {
             return Ok(());
         }
 
-        let data_operator = DataOperator::instance();
-        let target = SpillTarget::from_storage_params(data_operator.spill_params());
-        let operator = data_operator.spill_operator();
-        let buffer_pool = SpillsBufferPool::instance();
-
-        for spilled in std::mem::take(&mut self.spilled) {
+        let mut reader = self
+            .store
+            .read(std::mem::take(&mut self.spilled), ReadOptions {
+                max_rows: self.max_block_size,
+                ..Default::default()
+            });
+        while let Some(block) = reader.read()? {
+            check_interrupt()?;
             self.absorb_runtime_top_n_boundary();
-            let mut reader = buffer_pool.reader(
-                operator.clone(),
-                spilled.path,
-                self.spill_schema.clone(),
-                spilled.row_groups,
-                target,
-                self.read_settings,
-            )?;
-
-            while let Some(block) = reader.read()? {
-                check_interrupt()?;
-                let rows = R::from_column(&block.get_by_offset(self.sort_row_offset).to_column())?;
-                self.candidates.sift_sorted(block, rows)?;
-                self.publish_runtime_top_n_boundary();
-            }
+            let rows = R::from_column(&block.get_by_offset(self.sort_row_offset).to_column())?;
+            self.candidates.sift_sorted(block, rows)?;
+            self.publish_runtime_top_n_boundary();
         }
         Ok(())
     }

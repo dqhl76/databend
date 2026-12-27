@@ -18,6 +18,7 @@ use databend_common_io::prelude::bincode_deserialize_from_slice;
 use super::BATCH_SIZE;
 use super::StateAddr;
 use super::aggregate_function::AggregateStateSet;
+use super::partitioned_payload::PartitionMask;
 use super::partitioned_payload::PartitionedPayload;
 use super::payload::Payload;
 use super::payload_row::RowTypeVisitor;
@@ -228,12 +229,50 @@ impl Payload {
     }
 
     fn aggregate_flush(&self, state: &mut PayloadFlushState) -> Result<Option<DataBlock>> {
-        if !self.flush(state) {
+        if !self.scan_rows(state) {
             return Ok(None);
         }
+        let rows = &state.addresses[..state.row_count];
+        let places = &state.state_places[..state.row_count];
+        self.serialize_rows(rows, places).map(Some)
+    }
 
-        let row_count = state.row_count;
+    /// Like `aggregate_flush_all`, with a block for each of `partitions` partitions, the ones of a
+    /// hash table with this `partition_start_bit`. Leaves out the empty ones.
+    pub fn aggregate_flush_partitions(
+        &self,
+        partitions: usize,
+        partition_start_bit: u64,
+    ) -> Result<Vec<(usize, DataBlock)>> {
+        let mask = PartitionMask::with_start_bit(partitions as u64, partition_start_bit);
+        let mut rows = vec![vec![]; partitions];
+        for page in &self.pages {
+            for row in 0..page.rows {
+                let row = self.data_ptr(page, row);
+                rows[mask.index(row.hash(&self.row_layout))].push(row);
+            }
+        }
 
+        let mut blocks = Vec::with_capacity(partitions);
+        for (partition, rows) in rows.into_iter().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            let places = match self.aggrs.is_empty() {
+                true => vec![],
+                false => rows
+                    .iter()
+                    .map(|row| row.state_addr(&self.row_layout))
+                    .collect(),
+            };
+            blocks.push((partition, self.serialize_rows(&rows, &places)?));
+        }
+        Ok(blocks)
+    }
+
+    /// The states of `rows`, which are at `places`, then their group columns.
+    fn serialize_rows(&self, rows: &[RowPtr], places: &[StateAddr]) -> Result<DataBlock> {
+        let row_count = rows.len();
         let mut entries = Vec::with_capacity(self.aggrs.len() + self.group_types.len());
         if let Some(state_layout) = self.row_layout.states_layout.as_ref() {
             let mut builders = state_layout.serialize_builders(row_count);
@@ -245,17 +284,16 @@ impl Payload {
                 .zip(builders.iter_mut())
             {
                 let builders = builder.as_tuple_mut().unwrap().as_mut_slice();
-                func.serialize(
-                    AggregateStateSet::new(&state.state_places.as_slice()[0..row_count], loc),
-                    builders,
-                )?;
+                func.serialize(AggregateStateSet::new(places, loc), builders)?;
             }
 
             entries.extend(builders.into_iter().map(|builder| builder.build().into()));
         }
 
-        entries.extend_from_slice(&state.take_group_columns());
-        Ok(Some(DataBlock::new(entries, row_count)))
+        for col_index in 0..self.group_types.len() {
+            entries.push(self.flush_column(col_index, rows).into());
+        }
+        Ok(DataBlock::new(entries, row_count))
     }
 
     pub(super) fn flush(&self, flush_state: &mut PayloadFlushState) -> bool {

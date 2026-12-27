@@ -65,6 +65,7 @@ use databend_common_pipeline_transforms::sorts::core::select_row_type;
 use databend_common_pipeline_transforms::sorts::try_add_multi_sort_merge_with_flush_before_refill;
 use databend_common_pipeline_transforms::traits::SortSpiller;
 use databend_common_pipeline_transforms::traits::SpillReader;
+use databend_common_pipeline_transforms::traits::SpilledBlock;
 use databend_common_storages_fuse::FuseBlockPartInfo;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::BlockReader;
@@ -237,7 +238,7 @@ enum ReclusterMergeInput {
         reader: Option<FuseLowLevelFullRowReader>,
         position: usize,
     },
-    Spill(VecDeque<String>),
+    Spill(VecDeque<SpilledBlock>),
 }
 
 struct ReclusterMergeStream<R: Rows> {
@@ -301,11 +302,11 @@ where R::Converter: Send
         }
         let mut block = loop {
             let block = match &mut self.merge_input {
-                ReclusterMergeInput::Spill(paths) => {
-                    let Some(path) = paths.pop_front() else {
+                ReclusterMergeInput::Spill(blocks) => {
+                    let Some(spilled) = blocks.pop_front() else {
                         return Ok((None, false));
                     };
-                    let mut block = self.spiller.reader(&path)?.read()?;
+                    let mut block = self.spiller.reader(&spilled)?.read()?;
                     let key = block.get_last_column().clone();
                     block.pop_columns(1);
                     let batch = self.validate_batch(block, key)?;
@@ -412,7 +413,7 @@ trait ReclusterMergeExecution: Send {
 
 struct ReclusterMergeSpillJob<R: Rows> {
     merger: LoserTreeMerger<R, ReclusterMergeStream<R>>,
-    paths: VecDeque<String>,
+    spilled: VecDeque<SpilledBlock>,
 }
 
 struct ReclusterExternalMerge<R: Rows> {
@@ -440,7 +441,7 @@ where R::Converter: Send
             .with_flush_before_refill()
     }
 
-    fn spill_chunk(&self, mut block: DataBlock) -> Result<String> {
+    fn spill_chunk(&self, mut block: DataBlock) -> Result<SpilledBlock> {
         // Spill chunks carry an explicit key column, including simple-row encodings.
         let converter = R::Converter::new(self.merge_config.keys.clone())?;
         let keys = converter.convert(&block)?.to_column();
@@ -543,7 +544,7 @@ where R::Converter: Send
         }
         if let Some(mut job) = self.job.take() {
             if let Some(block) = job.merger.next_block()? {
-                job.paths.push_back(self.spill_chunk(block.maybe_gc())?);
+                job.spilled.push_back(self.spill_chunk(block.maybe_gc())?);
             }
             if !job.merger.is_finished() && self.pressure()? {
                 // Keep the spilled prefix separate from the recovered suffixes.
@@ -553,9 +554,9 @@ where R::Converter: Send
                     ));
                 }
                 self.recover_inputs(job.merger)?;
-                if !job.paths.is_empty() {
+                if !job.spilled.is_empty() {
                     self.completed.push_back(ReclusterMergeStream::new(
-                        ReclusterMergeInput::Spill(job.paths),
+                        ReclusterMergeInput::Spill(job.spilled),
                         &self.merge_config,
                         &self.spiller,
                     )?);
@@ -563,9 +564,9 @@ where R::Converter: Send
                 return Ok(None);
             }
             if job.merger.is_finished() {
-                if !job.paths.is_empty() {
+                if !job.spilled.is_empty() {
                     self.completed.push_back(ReclusterMergeStream::new(
-                        ReclusterMergeInput::Spill(job.paths),
+                        ReclusterMergeInput::Spill(job.spilled),
                         &self.merge_config,
                         &self.spiller,
                     )?);
@@ -619,7 +620,7 @@ where R::Converter: Send
         }
         self.job = Some(ReclusterMergeSpillJob {
             merger: self.merger(merge_streams),
-            paths: VecDeque::new(),
+            spilled: VecDeque::new(),
         });
         Ok(None)
     }
@@ -1138,11 +1139,16 @@ mod tests {
         ]);
         let keys = probe.converter.convert(&spilled)?.to_column();
         spilled.add_column(keys);
-        let path = spiller.spill(spilled)?;
+        let spilled = spiller.spill(spilled)?;
+        // The file is there once the block was read.
+        spiller.reader(&spilled)?.read()?;
         let operator = DataOperator::instance().spill_operator();
-        operator.delete(&path).await?;
+        let chunk = spilled
+            .downcast_ref::<crate::spillers::SpilledChunk>()
+            .unwrap();
+        operator.delete(chunk.path()).await?;
         let mut missing_spill = ReclusterMergeStream::<R>::new(
-            ReclusterMergeInput::Spill(VecDeque::from([path])),
+            ReclusterMergeInput::Spill(VecDeque::from([spilled])),
             &merge_config,
             &spiller,
         )?;

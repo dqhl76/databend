@@ -18,21 +18,19 @@ use std::sync::Arc;
 use databend_common_base::base::ProgressValues;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::DataSchema;
-use databend_common_expression::DataSchemaRef;
 use databend_common_expression::FilterExecutor;
 use databend_common_expression::FunctionContext;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
-use databend_common_storages_parquet::ReadSettings;
 
 use super::probe::CrossJoinProbe;
 use super::replay::CrossReplayState;
 use super::replay::ProbeSource;
 use crate::pipelines::memory_settings::MemorySettingsExt;
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::hash_join::common::JoinSpillWriter;
+use crate::pipelines::processors::transforms::hash_join::common::JOIN_BUFFER_LIMITS;
+use crate::pipelines::processors::transforms::hash_join::common::JoinSpiller;
 use crate::pipelines::processors::transforms::hash_join::common::SquashBlocks;
 use crate::pipelines::processors::transforms::hash_join::join::EmptyJoinStream;
 use crate::pipelines::processors::transforms::hash_join::join::Join;
@@ -40,7 +38,10 @@ use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
 use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
-use crate::spillers::SpillsDataReader;
+use crate::spillers::SpillBatch;
+use crate::spillers::SpillBuffer;
+use crate::spillers::SpillReader;
+use crate::spillers::SpilledChunk;
 
 /// The build bytes a processor holds even under memory pressure. Every round reads the whole probe
 /// side again, so small rounds would cost more than they save.
@@ -57,14 +58,13 @@ enum ReplayStage {
 /// The build side stays in memory until it causes memory pressure. Then both sides are spilled
 /// and `final_probe` joins them in rounds, see [`CrossReplayState`].
 pub struct CrossJoin {
-    ctx: Arc<QueryContext>,
     desc: Arc<HashJoinDesc>,
     basic_state: Arc<BasicHashJoinState>,
     replay_state: Arc<CrossReplayState>,
     /// All columns of the build chunks, which are stored projected.
     chunk_columns: BTreeSet<usize>,
 
-    /// Blocks of the side being consumed.
+    /// Blocks of the side being consumed, while it is not spilled.
     squash_blocks: SquashBlocks,
     filter_executor: Option<FilterExecutor>,
     max_block_size: usize,
@@ -75,13 +75,12 @@ pub struct CrossJoin {
     build_bytes: usize,
     /// [`MIN_BUILD_BYTES`], or 0 if the spill is forced.
     min_build_bytes: usize,
-    writer: Option<JoinSpillWriter>,
-    writer_pool_bytes: usize,
-    read_settings: ReadSettings,
-    /// The build file being loaded. It stays open across rounds, as it reads ahead.
-    build_reader: Option<SpillsDataReader>,
-    build_schema: DataSchemaRef,
-    probe_schema: DataSchemaRef,
+    spiller: JoinSpiller,
+    /// Rows of the side being spilled that are not written yet, and the chunks that are.
+    buffer: SpillBuffer,
+    spilled: Vec<SpilledChunk>,
+    /// Reads the build chunks. It stays open across rounds, as it reads ahead.
+    build_reader: Option<SpillReader>,
     /// Probe rows without columns to replay.
     probe_rows: usize,
 
@@ -125,58 +124,58 @@ impl CrossJoin {
                 true => 0,
                 false => MIN_BUILD_BYTES,
             },
-            writer: None,
-            writer_pool_bytes: settings
-                .get_spill_writer_memory_pool_size_mb()?
-                .saturating_mul(1024 * 1024),
-            read_settings: ReadSettings::from_settings(&settings)?,
+            spiller: JoinSpiller::create(&ctx)?,
+            buffer: SpillBuffer::new(1, JOIN_BUFFER_LIMITS),
+            spilled: vec![],
             build_reader: None,
-            build_schema: project_schema(&desc.build_schema, &desc.build_projection),
-            probe_schema: project_schema(&desc.probe_schema, &desc.probe_projection),
             probe_rows: 0,
             stage: ReplayStage::FlushProbe,
             round: 0,
             desc,
-            ctx,
         })
     }
 
     fn need_spill(&self) -> bool {
         // A cache scan reads the build chunks from memory.
         !self.desc.build_side_cached
-            // Rows without columns take no memory, and Parquet cannot store them.
+            // Rows without columns take no memory, and cannot be spilled.
             && !self.desc.build_projection.is_empty()
             && self.build_bytes >= self.min_build_bytes
             && self.memory_settings.check_spill()
     }
 
-    fn write(&mut self, block: DataBlock) -> Result<()> {
-        let writer = match &mut self.writer {
-            Some(writer) => writer,
-            None => self.writer.insert(JoinSpillWriter::create(
-                &self.ctx.query_id_spill_prefix(),
-                self.writer_pool_bytes,
-            )?),
-        };
-        writer.write(block)
+    fn spill_block(&mut self, block: DataBlock) -> Result<()> {
+        let ready = self.buffer.push(0, block);
+        self.write(ready)
+    }
+
+    fn write(&mut self, batches: Vec<SpillBatch>) -> Result<()> {
+        for (_, blocks) in batches {
+            check_interrupt()?;
+            self.spilled.push(self.spiller.write(blocks)?);
+        }
+        Ok(())
+    }
+
+    /// Writes what is still buffered and returns all chunks written, if any.
+    fn finish_spill(&mut self) -> Result<Option<Vec<SpilledChunk>>> {
+        let rest = self.buffer.drain();
+        self.write(rest)?;
+        let chunks = std::mem::take(&mut self.spilled);
+        Ok((!chunks.is_empty()).then_some(chunks))
     }
 
     fn spill_build_chunks(&mut self) -> Result<()> {
         while let Some(chunk) = self.basic_state.pop_chunk() {
-            check_interrupt()?;
-            self.write(chunk)?;
+            self.spill_block(chunk)?;
         }
         Ok(())
     }
 
     fn flush_probe(&mut self) -> Result<()> {
-        if let Some(block) = self.squash_blocks.finalize()? {
-            self.write(block)?;
-        }
-        if let Some(writer) = self.writer.take()
-            && let Some(file) = writer.close(&self.ctx)?
-        {
-            self.replay_state.add_probe_source(ProbeSource::File(file));
+        if let Some(chunks) = self.finish_spill()? {
+            self.replay_state
+                .add_probe_source(ProbeSource::Chunks(chunks));
         }
         if self.probe_rows > 0 {
             self.replay_state
@@ -190,16 +189,16 @@ impl CrossJoin {
             check_interrupt()?;
             if let Some(reader) = &mut self.build_reader {
                 if let Some(block) = reader.read()? {
-                    self.replay_state.finish_build_row_group();
+                    self.replay_state.finish_build_rows(block.num_rows());
                     return Ok(Some(block));
                 }
                 self.build_reader = None;
             }
 
-            let Some(file) = self.replay_state.steal_build_file() else {
+            let Some(chunks) = self.replay_state.steal_build_chunks() else {
                 return Ok(None);
             };
-            self.build_reader = Some(file.reader(self.build_schema.clone(), self.read_settings)?);
+            self.build_reader = Some(self.spiller.read(chunks));
         }
     }
 
@@ -259,10 +258,8 @@ impl Join for CrossJoin {
         if self.replay_state.is_spilled() {
             // Processors that finished before the spill started left their chunks in memory.
             self.spill_build_chunks()?;
-            if let Some(writer) = self.writer.take()
-                && let Some(file) = writer.close(&self.ctx)?
-            {
-                self.replay_state.add_build_file(file);
+            if let Some(chunks) = self.finish_spill()? {
+                self.replay_state.add_build_chunks(chunks);
             }
         }
         Ok(None)
@@ -283,11 +280,7 @@ impl Join for CrossJoin {
         if probe.num_columns() == 0 {
             self.probe_rows += probe.num_rows();
         } else {
-            let mut block = self.squash_blocks.add_block(probe)?;
-            while let Some(ready) = block {
-                self.write(ready)?;
-                block = self.squash_blocks.take_ready()?;
-            }
+            self.spill_block(probe)?;
         }
         Ok(Box::new(EmptyJoinStream))
     }
@@ -317,23 +310,13 @@ impl Join for CrossJoin {
                 self.stage = ReplayStage::RestoreBuild;
                 Ok(Some(Box::new(ReplayProbeStream {
                     replay_state: self.replay_state.clone(),
-                    probe_schema: self.probe_schema.clone(),
-                    read_settings: self.read_settings,
+                    spiller: self.spiller.clone(),
                     reader: None,
                     stream: self.stream(),
                 })))
             }
         }
     }
-}
-
-fn project_schema(schema: &DataSchemaRef, projection: &BTreeSet<usize>) -> DataSchemaRef {
-    Arc::new(DataSchema::new(
-        projection
-            .iter()
-            .map(|index| schema.field(*index).clone())
-            .collect(),
-    ))
 }
 
 /// Joins one probe block with the build chunks in memory.
@@ -381,9 +364,8 @@ impl JoinStream for CrossJoinStream<'_> {
 /// Joins the spilled probe side with the build chunks of one round.
 struct ReplayProbeStream<'a> {
     replay_state: Arc<CrossReplayState>,
-    probe_schema: DataSchemaRef,
-    read_settings: ReadSettings,
-    reader: Option<SpillsDataReader>,
+    spiller: JoinSpiller,
+    reader: Option<SpillReader>,
     stream: CrossJoinStream<'a>,
 }
 
@@ -401,10 +383,7 @@ impl ReplayProbeStream<'_> {
             match self.replay_state.steal_probe_source() {
                 None => return Ok(None),
                 Some(ProbeSource::Rows(rows)) => return Ok(Some(DataBlock::new(vec![], rows))),
-                Some(ProbeSource::File(file)) => {
-                    let reader = file.reader(self.probe_schema.clone(), self.read_settings)?;
-                    self.reader = Some(reader);
-                }
+                Some(ProbeSource::Chunks(chunks)) => self.reader = Some(self.spiller.read(chunks)),
             }
         }
     }

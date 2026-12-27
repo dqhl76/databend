@@ -28,6 +28,7 @@ mod runtime_filter;
 mod transform_hash_join;
 
 pub use broadcast_right_sync::BroadcastRightSyncDesc;
+pub use common::JoinSpiller;
 pub use common::wrap_nullable_block;
 pub use desc::HashJoinDesc;
 pub(crate) use desc::probes_all_pairs;

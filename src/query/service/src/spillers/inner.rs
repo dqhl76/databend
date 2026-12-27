@@ -31,8 +31,8 @@ use opendal::Operator;
 use opendal::services::Fs;
 
 use super::Location;
-use super::async_buffer::SpillTarget;
 use super::serialize::*;
+use super::store::SpillTarget;
 
 const WRITE_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
@@ -67,6 +67,8 @@ impl SpillerDiskConfig {
 
 pub trait SpillAdapter: Send + Sync + 'static {
     fn add_spill_file(&self, location: Location, layout: Layout, size: usize);
+    /// Counts bytes added to a file that was recorded before.
+    fn incr_spill_bytes(&self, bytes: usize);
     fn get_spill_layout(&self, location: &Location) -> Option<Layout>;
 }
 
@@ -153,7 +155,6 @@ impl<A> SpillerInner<A> {
                         debug_assert_eq!(path.size(), layout.iter().sum::<usize>())
                     }
                     Layout::Parquet => {}
-                    Layout::Aggregate => {}
                 }
 
                 match self.local_operator {

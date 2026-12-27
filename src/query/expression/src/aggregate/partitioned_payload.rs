@@ -49,7 +49,7 @@ pub(super) enum PartitionMask {
 }
 
 impl PartitionMask {
-    fn with_start_bit(partition_count: u64, start_bit: u64) -> Self {
+    pub(super) fn with_start_bit(partition_count: u64, start_bit: u64) -> Self {
         let radix_bits = partition_count.trailing_zeros() as u64;
         debug_assert_eq!(1 << radix_bits, partition_count);
         debug_assert!(start_bit + radix_bits <= 48);
@@ -61,7 +61,7 @@ impl PartitionMask {
     }
 
     #[inline]
-    fn index(&self, hash: u64) -> usize {
+    pub(super) fn index(&self, hash: u64) -> usize {
         match *self {
             Self::Radix { mask, shift } => ((hash & mask) >> shift) as _,
             Self::Route(partitions) => group_hash_route_index(hash, partitions) as _,

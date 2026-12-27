@@ -48,14 +48,21 @@ use crate::pipelines::processors::transforms::aggregator::AggregateSpiller;
 use crate::pipelines::processors::transforms::aggregator::AggregateStatesMeta;
 use crate::pipelines::processors::transforms::aggregator::AggregatorParams;
 use crate::pipelines::processors::transforms::aggregator::SerializedPayload;
-use crate::pipelines::processors::transforms::aggregator::SpilledPayload;
 use crate::pipelines::processors::transforms::aggregator::statistics::AggregationStatistics;
 use crate::pipelines::processors::transforms::aggregator::statistics::FinalAggregateFinishMode;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextSettings;
+use crate::spillers::SpilledChunk;
 
-const SPILL_BUCKET_NUM: usize = 4;
-const SPILL_BUCKET_BITS: u64 = SPILL_BUCKET_NUM.trailing_zeros() as u64;
+/// The partitions of a hash table, which are output one at a time.
+const TABLE_PARTITION_BITS: u64 = 2;
+/// The buckets each processor spills to. More than the partitions of a table, so that a bucket
+/// rarely has to be spilled again when it is merged.
+const SPILL_BUCKET_BITS: u64 = 4;
+const SPILL_BUCKET_NUM: usize = 1 << SPILL_BUCKET_BITS;
+const BUCKETS_PER_PARTITION: usize = 1 << (SPILL_BUCKET_BITS - TABLE_PARTITION_BITS);
+/// How much of a hash table is serialized at once to spill it.
+const SPILL_SERIALIZE_BYTES: usize = 16 << 20;
 /// The bits of the group hash that partition a hash table; each spill depth takes the next
 /// `SPILL_BUCKET_BITS` of them.
 const PARTITION_HASH_BITS: u64 = 48;
@@ -73,7 +80,8 @@ enum FinalInput {
 pub struct FinalAggregateTask {
     task_id: u64,
     spilled_depth: usize,
-    spilled_payload: Vec<SpilledPayload>,
+    bucket: isize,
+    spilled: Vec<SpilledChunk>,
     tx: Sender<FinalAggregateTask>,
 }
 
@@ -135,15 +143,7 @@ impl TransformFinalAggregate {
 
         let flush_state = PayloadFlushState::default();
 
-        let spiller = AggregateSpiller::try_create(
-            ctx.clone(),
-            SPILL_BUCKET_NUM,
-            params.states_schema(),
-            // Every final processor buffers the blocks it spills on its own: halve the block
-            // bytes to bound the buffers of all of them.
-            0,
-            params.max_block_bytes / 2,
-        )?;
+        let spiller = AggregateSpiller::create(ctx.clone(), SPILL_BUCKET_NUM);
 
         Ok(Box::new(TransformFinalAggregate {
             input,
@@ -186,7 +186,7 @@ impl TransformFinalAggregate {
             params.group_data_types.clone(),
             params.aggregate_functions.clone(),
             HashTableConfig::default()
-                .with_initial_radix_bits(SPILL_BUCKET_BITS)
+                .with_initial_radix_bits(TABLE_PARTITION_BITS)
                 .with_partition_start_bit(spilled_depth as u64 * SPILL_BUCKET_BITS),
         )
     }
@@ -359,10 +359,20 @@ impl TransformFinalAggregate {
         self.spilled_occurred = true;
         // No hash table means nothing was aggregated since the last reset.
         if let Some(v) = self.hashtable.take() {
-            for (bucket, payload) in v.payload.into_non_empty_bucket_payloads() {
-                check_interrupt()?;
-                let data_block = payload.aggregate_flush_all()?.consume_convert_to_full();
-                self.spiller.spill(bucket, data_block)?;
+            let start_bit =
+                self.current_partition_depth as u64 * SPILL_BUCKET_BITS + TABLE_PARTITION_BITS;
+            for (partition, payload) in v.payload.into_non_empty_bucket_payloads() {
+                for pages in payload.split_pages(usize::MAX, SPILL_SERIALIZE_BYTES) {
+                    check_interrupt()?;
+                    let blocks =
+                        pages.aggregate_flush_partitions(BUCKETS_PER_PARTITION, start_bit)?;
+                    drop(pages);
+                    for (index, block) in blocks {
+                        let bucket = partition * BUCKETS_PER_PARTITION + index;
+                        self.spiller
+                            .spill(bucket, block.consume_convert_to_full())?;
+                    }
+                }
             }
         }
         self.reset_hashtable(self.current_partition_depth);
@@ -389,13 +399,15 @@ impl TransformFinalAggregate {
             // another spill check or buffering results to form larger blocks.
             let mut output_rows = 0;
             let mut hash_index_resizes = 0;
-            for (bucket, data_block) in pending_blocks {
+            for (bucket, blocks) in pending_blocks {
                 self.ensure_spill_depth(spilled_depth);
                 // These states were already counted as input.
-                self.merge_serialized(SerializedPayload {
-                    bucket: bucket as isize,
-                    data_block,
-                })?;
+                for data_block in blocks {
+                    self.merge_serialized(SerializedPayload {
+                        bucket: bucket as isize,
+                        data_block,
+                    })?;
+                }
                 let (rows, resizes) = self.output_hashtable(None)?;
                 output_rows += rows;
                 hash_index_resizes += resizes;
@@ -526,32 +538,26 @@ impl TransformFinalAggregate {
     }
 
     fn spill_finish(&mut self, spilled_depth: usize, tx: Sender<FinalAggregateTask>) -> Result<()> {
-        let spilled_payload = self.spiller.spill_finish()?;
-        let mut chunks = (0..SPILL_BUCKET_NUM).map(|_| vec![]).collect::<Vec<_>>();
-        for payload in spilled_payload.into_iter() {
-            chunks[payload.bucket as usize].push(payload);
-        }
+        let buckets = self.spiller.spill_finish()?;
 
         let next_spill_depth = spilled_depth + 1;
-        for (bucket, chunk) in chunks.into_iter().enumerate() {
+        for (bucket, chunks) in buckets.into_iter().enumerate() {
             let task_id = self.next_task_id();
-            let rows = chunk
-                .iter()
-                .map(|payload| payload.row_group.num_rows() as usize)
-                .sum::<usize>();
+            let rows = chunks.iter().map(SpilledChunk::rows).sum::<usize>();
             log::info!(
-                "Spill finish emitted task: task_id={}, processor={}, spill_depth={}, bucket={}, payloads={}, rows={}",
+                "Spill finish emitted task: task_id={}, processor={}, spill_depth={}, bucket={}, chunks={}, rows={}",
                 task_id,
                 self.id,
                 spilled_depth,
                 bucket,
-                chunk.len(),
+                chunks.len(),
                 rows,
             );
             let spilled = FinalAggregateTask {
                 task_id,
                 spilled_depth: next_spill_depth,
-                spilled_payload: chunk,
+                bucket: bucket as isize,
+                spilled: chunks,
                 tx: tx.clone(),
             };
             tx.try_send(spilled).map_err(|e| {
@@ -658,13 +664,17 @@ impl Processor for TransformFinalAggregate {
             let need_check_spill = self.max_aggregate_spill_level > 0;
             self.handle_input(input, need_check_spill)?;
             return Ok(());
-        } else if let Some(mut task) = self.channel_data.take() {
+        } else if let Some(task) = self.channel_data.take() {
             self.ensure_spill_depth(task.spilled_depth);
             self.statistics.reset();
             let need_check_spill = task.spilled_depth < self.max_aggregate_spill_level;
-            for payload in mem::take(&mut task.spilled_payload) {
+            let mut reader = self.spiller.restore(task.spilled);
+            while let Some(data_block) = reader.read()? {
                 check_interrupt()?;
-                let restored = self.spiller.restore(payload)?;
+                let restored = SerializedPayload {
+                    bucket: task.bucket,
+                    data_block,
+                };
                 self.handle_serialized(restored, need_check_spill)?;
             }
             self.finish(Some(task.task_id), task.spilled_depth, task.tx)?;

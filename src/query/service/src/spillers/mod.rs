@@ -13,20 +13,30 @@
 // limitations under the License.
 
 mod adapter;
-mod async_buffer;
+mod buffer;
+mod codec;
 mod inner;
+mod object;
+mod reader;
+mod runtime;
 mod serialize;
 mod sort;
+mod store;
 #[cfg(test)]
 mod test_memory;
 
 pub use adapter::*;
-pub use async_buffer::BufferWriter;
-pub use async_buffer::SpillTarget;
-pub use async_buffer::SpillsBufferPool;
-pub use async_buffer::SpillsDataReader;
-pub use async_buffer::SpillsDataWriter;
+pub use buffer::BufferLimits;
+pub use buffer::SpillBatch;
+pub use buffer::SpillBuffer;
 pub use databend_common_pipeline_transforms::traits::Location;
 pub use inner::*;
+pub use object::SpilledChunk;
+pub use reader::ReadOptions;
+pub use reader::SpillReader;
+pub use runtime::SpillRuntime;
 pub use serialize::Layout;
 pub use sort::SortSpillerImpl;
+pub use store::SpillStore;
+pub use store::SpillTarget;
+pub(crate) use store::StoreInner;

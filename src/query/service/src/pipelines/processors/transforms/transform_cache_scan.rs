@@ -24,37 +24,35 @@ use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline::sources::SyncSource;
 use databend_common_pipeline::sources::SyncSourcer;
 use databend_common_sql::IndexType;
-use databend_common_storages_parquet::ReadSettings;
 
 use crate::pipelines::processors::HashJoinDesc;
 use crate::pipelines::processors::transforms::HybridLevelStates;
+use crate::pipelines::processors::transforms::JoinSpiller;
 use crate::sessions::QueryContext;
 use crate::sessions::TableContextProgress;
-use crate::spillers::SpillsDataReader;
+use crate::spillers::SpillReader;
 
 pub struct HashJoinCacheState {
     states: HybridLevelStates,
-    desc: Arc<HashJoinDesc>,
-    /// Offsets of the output columns in the spill files, which hold every build column.
-    file_offsets: Vec<usize>,
+    /// Offsets of the output columns in the spilled chunks, which hold every build column.
+    spilled_offsets: Vec<usize>,
     /// Offsets of the output columns in the memory chunks, which are stored projected.
     chunk_offsets: Vec<usize>,
-    /// The next chunk or spill file to read, shared by the sources of one scan.
+    /// The next chunk or list of spilled chunks to read, shared by the sources of one scan.
     next: Arc<AtomicUsize>,
-    read_settings: ReadSettings,
-    reader: Option<SpillsDataReader>,
+    spiller: JoinSpiller,
+    reader: Option<SpillReader>,
 }
 
 impl Clone for HashJoinCacheState {
     fn clone(&self) -> Self {
         HashJoinCacheState {
             states: self.states.clone(),
-            desc: self.desc.clone(),
-            file_offsets: self.file_offsets.clone(),
+            spilled_offsets: self.spilled_offsets.clone(),
             chunk_offsets: self.chunk_offsets.clone(),
             next: self.next.clone(),
-            read_settings: self.read_settings,
-            // Every source reads its own files.
+            spiller: self.spiller.clone(),
+            // Every source reads its own chunks.
             reader: None,
         }
     }
@@ -65,8 +63,8 @@ impl HashJoinCacheState {
     pub fn new(
         column_indexes: Vec<IndexType>,
         states: HybridLevelStates,
-        desc: Arc<HashJoinDesc>,
-        read_settings: ReadSettings,
+        desc: &HashJoinDesc,
+        spiller: JoinSpiller,
     ) -> HashJoinCacheState {
         let chunk_offsets = column_indexes
             .iter()
@@ -74,11 +72,10 @@ impl HashJoinCacheState {
             .collect();
         HashJoinCacheState {
             states,
-            desc,
-            file_offsets: column_indexes,
+            spilled_offsets: column_indexes,
             chunk_offsets,
             next: Arc::new(AtomicUsize::new(0)),
-            read_settings,
+            spiller,
             reader: None,
         }
     }
@@ -90,21 +87,21 @@ impl HashJoinCacheState {
             return Ok(chunk.map(|chunk| select_columns(chunk, &self.chunk_offsets)));
         }
 
-        // The join restores the files only after its probe input, which this scan feeds, ends.
+        // The join restores the chunks only after its probe input, which this scan feeds, ends.
         loop {
             check_interrupt()?;
             if let Some(reader) = &mut self.reader {
                 if let Some(block) = reader.read()? {
-                    return Ok(Some(select_columns(&block, &self.file_offsets)));
+                    return Ok(Some(select_columns(&block, &self.spilled_offsets)));
                 }
                 self.reader = None;
             }
 
             let index = self.next.fetch_add(1, Ordering::Relaxed);
-            let Some(file) = self.states.hybrid.spilled_build_file(index) else {
+            let Some(chunks) = self.states.hybrid.spilled_build_chunks(index) else {
                 return Ok(None);
             };
-            self.reader = Some(file.reader(self.desc.build_schema.clone(), self.read_settings)?);
+            self.reader = Some(self.spiller.read(chunks));
         }
     }
 }

@@ -20,7 +20,6 @@ use databend_common_expression::DataSchemaRef;
 use databend_common_expression::DataSchemaRefExt;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::plans::CacheSource;
-use databend_common_storages_parquet::ReadSettings;
 
 use crate::physical_plans::format::CacheScanFormatter;
 use crate::physical_plans::format::PhysicalFormat;
@@ -30,6 +29,7 @@ use crate::physical_plans::physical_plan::PhysicalPlanMeta;
 use crate::physical_plans::physical_plan_builder::PhysicalPlanBuilder;
 use crate::pipelines::PipelineBuilder;
 use crate::pipelines::processors::transforms::HashJoinCacheState;
+use crate::pipelines::processors::transforms::JoinSpiller;
 use crate::pipelines::processors::transforms::TransformCacheScan;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -91,8 +91,8 @@ impl IPhysicalPlan for CacheScan {
         let cache_state = HashJoinCacheState::new(
             column_indexes,
             join.states.clone(),
-            join.desc.clone(),
-            ReadSettings::from_settings(&builder.settings)?,
+            &join.desc,
+            JoinSpiller::create(&builder.ctx)?,
         );
 
         builder.main_pipeline.add_source(

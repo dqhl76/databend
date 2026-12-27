@@ -45,7 +45,6 @@ use parquet::file::reader::ChunkReader;
 pub enum Layout {
     ArrowIpc(Box<[usize]>),
     Parquet,
-    Aggregate,
 }
 
 pub(super) fn serialize_blocks(
@@ -98,7 +97,6 @@ pub(super) fn deserialize_block(columns_layout: &Layout, data: Buffer) -> Result
     match columns_layout {
         Layout::ArrowIpc(layout) => bare_blocks_from_arrow_ipc(layout, data),
         Layout::Parquet => bare_blocks_from_parquet(BufferReader(data)),
-        Layout::Aggregate => unreachable!(),
     }
 }
 

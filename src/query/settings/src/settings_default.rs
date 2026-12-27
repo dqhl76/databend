@@ -555,13 +555,6 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=100)),
                 }),
-                ("spill_writer_memory_pool_size_mb", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(20),
-                    desc: "Set the memory pool size (MB) for each spill writer.",
-                    mode: SettingMode::Both,
-                    scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(1..=u64::MAX)),
-                }),
                 ("spilling_file_format", DefaultSettingValue {
                     value: UserSettingValue::String("parquet".to_string()),
                     desc: "Set the storage file format for spilling.",
@@ -1814,7 +1807,7 @@ impl DefaultSettings {
                 }),
                 ("max_aggregate_spill_level", DefaultSettingValue {
                     value: UserSettingValue::UInt64(3),
-                    desc: "Maximum recursion depth for the aggregate spill. Each recursion level repartition data into 4 smaller parts to ensure it fits in memory.",
+                    desc: "Maximum recursion depth for the aggregate spill. Each recursion level repartition data into 16 smaller parts to ensure it fits in memory.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=16)),

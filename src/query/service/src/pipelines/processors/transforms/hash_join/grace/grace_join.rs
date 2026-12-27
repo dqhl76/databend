@@ -12,118 +12,74 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::VecDeque;
-use std::collections::btree_map::Entry;
 use std::sync::Arc;
-use std::sync::PoisonError;
 
 use databend_common_base::base::ProgressValues;
 use databend_common_exception::Result;
-use databend_common_expression::BlockPartitionStream;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FunctionContext;
 use databend_common_expression::HashMethodKind;
 use databend_common_expression::hash_util::hash_by_method;
 use databend_common_pipeline::core::check_interrupt;
-use databend_common_storages_parquet::ReadSettings;
 
 use crate::pipelines::processors::HashJoinDesc;
-use crate::pipelines::processors::transforms::hash_join::common::JoinSpillWriter;
-use crate::pipelines::processors::transforms::hash_join::common::SpillMetadata;
+use crate::pipelines::processors::transforms::hash_join::common::JOIN_BUFFER_LIMITS;
+use crate::pipelines::processors::transforms::hash_join::common::JoinSpiller;
 use crate::pipelines::processors::transforms::hash_join::grace::grace_state::GraceHashJoinState;
+use crate::pipelines::processors::transforms::hash_join::grace::grace_state::PartitionChunks;
 use crate::pipelines::processors::transforms::hash_join::hybrid::HybridHashJoin;
 use crate::pipelines::processors::transforms::hash_join::join::EmptyJoinStream;
 use crate::pipelines::processors::transforms::hash_join::join::Join;
 use crate::pipelines::processors::transforms::hash_join::join::JoinStream;
 use crate::pipelines::processors::transforms::hash_join_table::hash_bits;
 use crate::sessions::QueryContext;
-use crate::sessions::TableContextSettings;
-use crate::spillers::SpillsDataReader;
+use crate::spillers::SpillBatch;
+use crate::spillers::SpillBuffer;
+use crate::spillers::SpillReader;
 
-const BYTES_PER_MIB: usize = 1024 * 1024;
+const PARTITIONS: usize = 16;
 
 pub struct GraceHashJoin {
     pub(crate) desc: Arc<HashJoinDesc>,
     pub(crate) hash_method_kind: HashMethodKind,
     pub(crate) function_context: FunctionContext,
 
-    pub(crate) location_prefix: String,
-    pub(crate) writer_pool_bytes: usize,
     pub(crate) shift_bits: usize,
 
     pub(crate) stage: RestoreStage,
     pub(crate) state: Arc<GraceHashJoinState>,
 
-    pub(crate) partitions: Vec<JoinSpillWriter>,
-    pub(crate) build_partition_stream: BlockPartitionStream,
-    pub(crate) probe_partition_stream: BlockPartitionStream,
+    pub(crate) spiller: JoinSpiller,
+    /// Rows of the side being consumed that are not written yet.
+    pub(crate) buffer: SpillBuffer,
+    /// Chunks of the side being consumed, by partition.
+    pub(crate) partitions: Vec<PartitionChunks>,
 
     pub(crate) memory_hash_join: HybridHashJoin,
-    pub(crate) read_settings: ReadSettings,
 }
 
 impl Join for GraceHashJoin {
     fn add_block(&mut self, data: Option<DataBlock>) -> Result<()> {
-        let ready_partitions = match data {
-            None => self.finalize_build_data(),
-            Some(data) => self.partition_build_data(data)?,
-        };
-
-        for (id, data_block) in ready_partitions {
-            check_interrupt()?;
-            self.partitions[id].write(data_block)?;
+        match data {
+            None => self.flush_buffer(),
+            Some(data) => {
+                let keys = self.desc.build_keys(&data, &self.function_context)?;
+                self.spill_block(keys, data)
+            }
         }
-
-        Ok(())
     }
 
     fn final_build(&mut self) -> Result<Option<ProgressValues>> {
-        let mut partitions_meta = Vec::with_capacity(self.partitions.len());
-
-        let mut ready_partitions = Vec::with_capacity(self.partitions.len());
-        for id in 0..self.partitions.len() {
-            check_interrupt()?;
-            let mut partition =
-                JoinSpillWriter::create(&self.location_prefix, self.writer_pool_bytes)?;
-
-            std::mem::swap(&mut self.partitions[id], &mut partition);
-            ready_partitions.push(partition);
+        self.flush_buffer()?;
+        for (id, chunks) in self.take_partitions() {
+            self.state.add_build_chunks(id, chunks);
         }
-
-        for (id, partition) in ready_partitions.into_iter().enumerate() {
-            check_interrupt()?;
-            if let Some(metadata) = partition.close(&self.state.ctx)? {
-                partitions_meta.push((id, metadata));
-            }
-        }
-
-        if !partitions_meta.is_empty() {
-            let locked = self.state.mutex.lock();
-            let _locked = locked.unwrap_or_else(PoisonError::into_inner);
-
-            for (id, metadata) in partitions_meta {
-                match self.state.build_row_groups.as_mut().entry(id) {
-                    Entry::Occupied(mut v) => {
-                        v.get_mut().push(metadata);
-                    }
-                    Entry::Vacant(v) => {
-                        v.insert(vec![metadata]);
-                    }
-                }
-            }
-        }
-
         Ok(None)
     }
 
     fn probe_block(&mut self, data: DataBlock) -> Result<Box<dyn JoinStream + '_>> {
-        let ready_partitions = self.partition_probe_data(data)?;
-
-        for (id, data_block) in ready_partitions {
-            check_interrupt()?;
-            self.partitions[id].write(data_block)?;
-        }
-
+        let keys = self.desc.probe_keys(&data, &self.function_context)?;
+        self.spill_block(keys, data)?;
         Ok(Box::new(EmptyJoinStream))
     }
 
@@ -135,7 +91,7 @@ impl Join for GraceHashJoin {
                 Ok(Some(Box::new(EmptyJoinStream)))
             }
             RestoreStage::RestoreBuild => {
-                if !self.advance_restore_partition() {
+                if !self.state.advance() {
                     return Ok(None);
                 }
 
@@ -163,11 +119,8 @@ impl Join for GraceHashJoin {
                     return Ok(Some(stream));
                 }
 
-                let locked = self.state.mutex.lock();
-                let _locked = locked.unwrap_or_else(PoisonError::into_inner);
-
                 self.stage = RestoreStage::RestoreBuild;
-                *self.state.restore_partition.as_mut() = None;
+                self.state.release();
                 self.memory_hash_join.reset();
                 Ok(Some(Box::new(EmptyJoinStream)))
             },
@@ -185,80 +138,23 @@ impl GraceHashJoin {
         memory_hash_join: HybridHashJoin,
         shift_bits: usize,
     ) -> Result<GraceHashJoin> {
-        let settings = ctx.get_settings();
-        let rows = settings.get_max_block_size()? as usize;
-        let bytes = settings.get_max_block_bytes()? as usize;
-        let location_prefix = ctx.query_id_spill_prefix();
-        let writer_pool_bytes = settings
-            .get_spill_writer_memory_pool_size_mb()?
-            .saturating_mul(BYTES_PER_MIB);
-
-        let mut partitions = Vec::with_capacity(16);
-
-        for _ in 0..16 {
-            partitions.push(JoinSpillWriter::create(
-                &location_prefix,
-                writer_pool_bytes,
-            )?);
-        }
-
         Ok(GraceHashJoin {
             desc,
             state,
             shift_bits,
-            location_prefix,
-            writer_pool_bytes,
             hash_method_kind,
             memory_hash_join,
             function_context: function_ctx,
             stage: RestoreStage::FlushMemory,
-            partitions,
-            read_settings: ReadSettings::from_settings(&ctx.get_settings())?,
-            build_partition_stream: BlockPartitionStream::create(rows, bytes, 16),
-            probe_partition_stream: BlockPartitionStream::create(rows, bytes, 16),
+            spiller: JoinSpiller::create(&ctx)?,
+            buffer: SpillBuffer::new(PARTITIONS, JOIN_BUFFER_LIMITS),
+            partitions: vec![vec![]; PARTITIONS],
         })
     }
 
-    fn advance_restore_partition(&mut self) -> bool {
-        let locked = self.state.mutex.lock();
-        let _locked = locked.unwrap_or_else(PoisonError::into_inner);
-
-        if self.state.restore_partition.is_none() {
-            let Some((id, data)) = self.state.build_row_groups.as_mut().pop_first() else {
-                let Some((id, data)) = self.state.probe_row_groups.as_mut().pop_first() else {
-                    *self.state.finished.as_mut() = true;
-                    return false;
-                };
-
-                // Only left join?
-                *self.state.restore_partition.as_mut() = Some(id);
-                self.state.restore_build_queue.as_mut().clear();
-                *self.state.restore_probe_queue.as_mut() = VecDeque::from(data);
-                return true;
-            };
-
-            *self.state.restore_partition.as_mut() = Some(id);
-            *self.state.restore_build_queue.as_mut() = VecDeque::from(data);
-
-            self.state.restore_probe_queue.as_mut().clear();
-            if let Some(probe_spills_data) = self.state.probe_row_groups.as_mut().remove(&id) {
-                *self.state.restore_probe_queue.as_mut() = VecDeque::from(probe_spills_data);
-            }
-        }
-
-        !*self.state.finished
-    }
-
-    fn steal_restore_build_task(&mut self) -> Option<SpillMetadata> {
-        let locked = self.state.mutex.lock();
-        let _locked = locked.unwrap_or_else(PoisonError::into_inner);
-        self.state.restore_build_queue.as_mut().pop_front()
-    }
-
     fn restore_build_data(&mut self) -> Result<()> {
-        while let Some(data) = self.steal_restore_build_task() {
-            let mut reader = data.reader(self.desc.build_schema.clone(), self.read_settings)?;
-
+        while let Some(chunks) = self.state.steal_build_chunks() {
+            let mut reader = self.spiller.read(chunks);
             loop {
                 check_interrupt()?;
                 let Some(data_block) = reader.read()? else {
@@ -271,18 +167,38 @@ impl GraceHashJoin {
         self.memory_hash_join.add_block(None)
     }
 
-    fn partition_build_data(&mut self, data: DataBlock) -> Result<Vec<(usize, DataBlock)>> {
-        let keys = self.desc.build_keys(&data, &self.function_context)?;
+    fn spill_block(&mut self, keys: DataBlock, data: DataBlock) -> Result<()> {
         let partition_ids = self.partition_ids(keys)?;
-        self.build_partition_stream
-            .partition(partition_ids, data, true)
+        let blocks = data.scatter(&partition_ids, PARTITIONS)?;
+        drop(data);
+        for (id, block) in blocks.into_iter().enumerate() {
+            let ready = self.buffer.push(id, block);
+            self.write(ready)?;
+        }
+        Ok(())
     }
 
-    fn partition_probe_data(&mut self, data: DataBlock) -> Result<Vec<(usize, DataBlock)>> {
-        let keys = self.desc.probe_keys(&data, &self.function_context)?;
-        let partition_ids = self.partition_ids(keys)?;
-        self.probe_partition_stream
-            .partition(partition_ids, data, true)
+    fn flush_buffer(&mut self) -> Result<()> {
+        let rest = self.buffer.drain();
+        self.write(rest)
+    }
+
+    fn write(&mut self, batches: Vec<SpillBatch>) -> Result<()> {
+        for (id, blocks) in batches {
+            check_interrupt()?;
+            self.partitions[id].push(self.spiller.write(blocks)?);
+        }
+        Ok(())
+    }
+
+    /// The chunks written so far, by partition.
+    fn take_partitions(&mut self) -> Vec<(usize, PartitionChunks)> {
+        self.partitions
+            .iter_mut()
+            .map(std::mem::take)
+            .enumerate()
+            .filter(|(_, chunks)| !chunks.is_empty())
+            .collect()
     }
 
     fn partition_ids(&self, mut keys: DataBlock) -> Result<Vec<u64>> {
@@ -302,53 +218,11 @@ impl GraceHashJoin {
         Ok(hashes)
     }
 
-    fn finalize_build_data(&mut self) -> Vec<(usize, DataBlock)> {
-        let ready_partitions_id = self.build_partition_stream.partition_ids();
-        let mut ready_partitions = Vec::with_capacity(ready_partitions_id.len());
-        for id in ready_partitions_id {
-            if let Some(data) = self.build_partition_stream.finalize_partition(id) {
-                ready_partitions.push((id, data));
-            }
-        }
-        ready_partitions
-    }
-
     fn finalize_probe_data(&mut self) -> Result<()> {
-        let ready_partitions_id = self.probe_partition_stream.partition_ids();
-
-        for id in ready_partitions_id {
-            check_interrupt()?;
-            if let Some(data_block) = self.probe_partition_stream.finalize_partition(id) {
-                self.partitions[id].write(data_block)?;
-            }
+        self.flush_buffer()?;
+        for (id, chunks) in self.take_partitions() {
+            self.state.add_probe_chunks(id, chunks);
         }
-
-        let ready_partitions = std::mem::take(&mut self.partitions);
-        let mut partitions_meta = Vec::with_capacity(self.partitions.len());
-
-        for (id, partition) in ready_partitions.into_iter().enumerate() {
-            check_interrupt()?;
-            if let Some(metadata) = partition.close(&self.state.ctx)? {
-                partitions_meta.push((id, metadata));
-            }
-        }
-
-        if !partitions_meta.is_empty() {
-            let locked = self.state.mutex.lock();
-            let _locked = locked.unwrap_or_else(PoisonError::into_inner);
-
-            for (id, metadata) in partitions_meta {
-                match self.state.probe_row_groups.as_mut().entry(id) {
-                    Entry::Occupied(mut v) => {
-                        v.get_mut().push(metadata);
-                    }
-                    Entry::Vacant(v) => {
-                        v.insert(vec![metadata]);
-                    }
-                }
-            }
-        }
-
         Ok(())
     }
 }
@@ -384,7 +258,7 @@ pub enum RestoreStage {
 
 pub struct RestoreProbeStream<'a> {
     join: &'a mut GraceHashJoin,
-    spills_reader: Option<SpillsDataReader>,
+    spills_reader: Option<SpillReader>,
     joined_stream: Option<Box<dyn JoinStream + 'a>>,
 }
 
@@ -395,12 +269,6 @@ impl<'a> RestoreProbeStream<'a> {
             spills_reader: None,
             joined_stream: None,
         })
-    }
-
-    fn steal_restore_probe_task(&mut self) -> Option<SpillMetadata> {
-        let locked = self.join.state.mutex.lock();
-        let _locked = locked.unwrap_or_else(PoisonError::into_inner);
-        self.join.state.restore_probe_queue.as_mut().pop_front()
     }
 }
 
@@ -437,14 +305,10 @@ impl RestoreProbeStream<'_> {
         loop {
             check_interrupt()?;
             if self.spills_reader.is_none() {
-                if let Some(data) = self.steal_restore_probe_task() {
-                    let schema = self.join.desc.probe_schema.clone();
-                    self.spills_reader = Some(data.reader(schema, self.join.read_settings)?);
-                }
-
-                if self.spills_reader.is_none() {
+                let Some(chunks) = self.join.state.steal_probe_chunks() else {
                     return Ok(None);
-                }
+                };
+                self.spills_reader = Some(self.join.spiller.read(chunks));
             }
 
             if let Some(mut spills_reader) = self.spills_reader.take() {

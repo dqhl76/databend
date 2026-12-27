@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::any::Any;
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::sync::Arc;
+
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 use databend_storages_common_cache::TempPath;
@@ -34,6 +39,44 @@ impl Location {
     }
 }
 
+/// A block spilled by a [`SortSpiller`], which only knows itself where the block is.
+#[derive(Clone)]
+pub struct SpilledBlock(Arc<dyn Any + Send + Sync>);
+
+impl SpilledBlock {
+    pub fn new<T: Any + Send + Sync>(block: T) -> Self {
+        SpilledBlock(Arc::new(block))
+    }
+
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+
+    fn address(&self) -> usize {
+        Arc::as_ptr(&self.0).cast::<()>() as usize
+    }
+}
+
+impl PartialEq for SpilledBlock {
+    fn eq(&self, other: &Self) -> bool {
+        self.address() == other.address()
+    }
+}
+
+impl Eq for SpilledBlock {}
+
+impl Hash for SpilledBlock {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.address().hash(state)
+    }
+}
+
+impl std::fmt::Debug for SpilledBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SpilledBlock({:#x})", self.address())
+    }
+}
+
 /// A prefetched spill block, decoded on the consuming processor's thread.
 pub trait SpillReader: Send {
     fn read(self) -> Result<DataBlock>;
@@ -42,8 +85,8 @@ pub trait SpillReader: Send {
 pub trait SortSpiller: Clone + Send + Sync + 'static {
     type Reader: SpillReader;
 
-    fn spill(&self, data_block: DataBlock) -> Result<String>;
-    fn reader(&self, location: &str) -> Result<Self::Reader>;
+    fn spill(&self, data_block: DataBlock) -> Result<SpilledBlock>;
+    fn reader(&self, block: &SpilledBlock) -> Result<Self::Reader>;
     fn memory_settings(&self) -> &MemorySettings;
 }
 

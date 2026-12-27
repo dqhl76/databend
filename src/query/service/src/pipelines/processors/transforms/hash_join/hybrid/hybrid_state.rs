@@ -22,8 +22,8 @@ use concurrent_queue::ConcurrentQueue;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
 
-use crate::pipelines::processors::transforms::hash_join::common::SpillMetadata;
 use crate::pipelines::processors::transforms::hash_join::grace::GraceHashJoinState;
+use crate::pipelines::processors::transforms::hash_join::grace::PartitionChunks;
 use crate::pipelines::processors::transforms::hash_join::hash_join_factory::HashJoinFactory;
 use crate::pipelines::processors::transforms::hash_join::memory::BasicHashJoinState;
 use crate::sessions::QueryContext;
@@ -116,20 +116,20 @@ impl HybridHashJoinState {
         }
 
         let states = NextLevelStates {
-            grace: GraceHashJoinState::create(self.ctx.clone()),
+            grace: Default::default(),
             level: self.factory.create_level_states(self.level + 1)?,
         };
         *next_level = Some(states.clone());
         Ok(states)
     }
 
-    /// The `index`-th file holding build rows of this level, once it switched to grace mode.
-    pub fn spilled_build_file(&self, index: usize) -> Option<SpillMetadata> {
+    /// The `index`-th list of spilled build chunks, once this level switched to grace mode.
+    pub fn spilled_build_chunks(&self, index: usize) -> Option<PartitionChunks> {
         let next_level = self
             .next_level
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        next_level.as_ref()?.grace.build_file(index)
+        next_level.as_ref()?.grace.build_chunks(index)
     }
 
     pub fn reset_next_level_states(&self) {

@@ -12,31 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ops::Range;
 use std::sync::Arc;
 
-use databend_base::uniq_id::GlobalUniq;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
-use databend_common_expression::DataSchemaRef;
 use databend_common_pipeline::core::check_interrupt;
 use databend_common_pipeline_transforms::MemorySettings;
 use databend_common_pipeline_transforms::sorts::SortedBlockIterator;
-use databend_common_pipeline_transforms::traits::Location;
-use databend_common_storage::DataOperator;
-use databend_common_storages_parquet::ReadSettings;
-use parquet::file::metadata::RowGroupMetaData;
 
 use crate::pipelines::processors::transforms::DataProcessorStrategy;
 use crate::sessions::QueryContext;
-use crate::spillers::Layout;
-use crate::spillers::SpillAdapter;
-use crate::spillers::SpillTarget;
-use crate::spillers::SpillsBufferPool;
-use crate::spillers::SpillsDataWriter;
+use crate::spillers::ReadOptions;
+use crate::spillers::SpillStore;
+use crate::spillers::SpilledChunk;
 
-/// Maximum number of row groups per file before rotating to a new file.
-const MAX_ROW_GROUPS_PER_FILE: usize = 2 << 15;
 const MAX_CONCAT_BYTES: usize = 32 * 1024 * 1024;
 
 fn concat_data_blocks(data_blocks: Vec<DataBlock>, target_size: usize) -> Result<Vec<DataBlock>> {
@@ -73,137 +62,10 @@ fn written_size(blocks: &[DataBlock]) -> usize {
         .sum()
 }
 
-struct PartitionFileWriter {
-    path: String,
-    writer: SpillsDataWriter,
-    schema: Option<DataSchemaRef>,
-    row_groups: usize,
-    // Each run is a sorted sequence of consecutive row groups.
-    runs: Vec<Range<usize>>,
-}
-
-impl PartitionFileWriter {
-    fn create(prefix: &str, writer_pool_bytes: usize) -> Result<Self> {
-        let data_operator = DataOperator::instance();
-        let target = SpillTarget::from_storage_params(data_operator.spill_params());
-        let operator = data_operator.spill_operator();
-        let buffer_pool = SpillsBufferPool::instance();
-        let path = format!("{}/{}", prefix, GlobalUniq::unique());
-        let writer = buffer_pool.writer(operator, path.clone(), writer_pool_bytes, target)?;
-        Ok(Self {
-            path,
-            writer,
-            schema: None,
-            row_groups: 0,
-            runs: Vec::new(),
-        })
-    }
-
-    /// Write one sorted run, one row group per page, so it can be read back
-    /// page by page.
-    fn write_run(&mut self, run: SortedBlockIterator) -> Result<usize> {
-        let start = self.row_groups;
-        for page in run {
-            check_interrupt()?;
-            let page = page?;
-            if page.is_empty() {
-                continue;
-            }
-            if self.schema.is_none() {
-                self.schema = Some(Arc::new(page.infer_schema()));
-            }
-            self.writer.write(page)?;
-            self.row_groups = self.writer.flush_row_groups()?;
-        }
-        if self.row_groups > start {
-            self.runs.push(start..self.row_groups);
-        }
-        Ok(self.row_groups)
-    }
-
-    fn close(self, ctx: &Arc<QueryContext>) -> Result<PartitionFileReader> {
-        let Self {
-            path,
-            writer,
-            schema,
-            runs,
-            ..
-        } = self;
-        let (bytes_written, row_groups) = writer.close()?;
-        log::debug!(
-            path = path,
-            bytes_written;
-            "partition file closed"
-        );
-
-        if bytes_written > 0 {
-            SpillAdapter::add_spill_file(
-                ctx,
-                Location::Remote(path.clone()),
-                Layout::Parquet,
-                bytes_written,
-            );
-        }
-
-        Ok(PartitionFileReader {
-            path,
-            row_groups,
-            runs,
-            schema: schema.unwrap_or_else(|| Arc::new(Default::default())),
-        })
-    }
-}
-
-struct PartitionFileReader {
-    path: String,
-    row_groups: Vec<RowGroupMetaData>,
-    runs: Vec<Range<usize>>,
-    schema: DataSchemaRef,
-}
-
-impl PartitionFileReader {
-    /// Open every run of this file. Each reader fetches its row groups in
-    /// order and holds at most one ahead of the page being merged.
-    fn open_runs(self) -> Result<Vec<SortedBlockIterator>> {
-        let data_operator = DataOperator::instance();
-        let target = SpillTarget::from_storage_params(data_operator.spill_params());
-        let buffer_pool = SpillsBufferPool::instance();
-        self.runs
-            .iter()
-            .filter(|run| !run.is_empty())
-            .map(|run| {
-                let mut reader = buffer_pool.reader(
-                    data_operator.spill_operator(),
-                    self.path.clone(),
-                    self.schema.clone(),
-                    self.row_groups[run.clone()].to_vec(),
-                    target,
-                    ReadSettings::default(),
-                )?;
-                Ok(Box::new(std::iter::from_fn(move || {
-                    check_interrupt().and_then(|_| reader.read()).transpose()
-                })) as SortedBlockIterator)
-            })
-            .collect()
-    }
-}
-
-// --- Partition slot state machine ---
-
-#[derive(Default)]
-enum PartitionSpillState {
-    #[default]
-    Empty,
-    Writing {
-        writer: PartitionFileWriter,
-    },
-    Reading,
-}
-
 struct PartitionSlot {
     id: usize,
-    state: PartitionSpillState,
-    readers: Vec<PartitionFileReader>,
+    /// Sorted runs, one chunk per page.
+    runs: Vec<Vec<SpilledChunk>>,
     buffered_blocks: Vec<DataBlock>,
     buffered_size: usize,
     spilled_size: usize,
@@ -213,8 +75,7 @@ impl PartitionSlot {
     fn new(id: usize) -> Self {
         Self {
             id,
-            state: Default::default(),
-            readers: Default::default(),
+            runs: Default::default(),
             buffered_blocks: Default::default(),
             buffered_size: Default::default(),
             spilled_size: Default::default(),
@@ -235,64 +96,36 @@ impl PartitionSlot {
         }
     }
 
-    #[fastrace::trace(name = "PartitionSlot::spill_blocks")]
-    fn spill_blocks(
-        &mut self,
-        ctx: &Arc<QueryContext>,
-        prefix: &str,
-        writer_pool_bytes: usize,
-        run: SortedBlockIterator,
-    ) -> Result<()> {
-        log::debug!(id = self.id; "spill new run");
-
-        match &mut self.state {
-            PartitionSpillState::Empty => {
-                let mut writer = PartitionFileWriter::create(prefix, writer_pool_bytes)?;
-                let row_group_count = writer.write_run(run)?;
-                if row_group_count >= MAX_ROW_GROUPS_PER_FILE {
-                    let reader = writer.close(ctx)?;
-                    self.readers.push(reader);
-                } else {
-                    self.state = PartitionSpillState::Writing { writer };
-                }
-                Ok(())
-            }
-            PartitionSpillState::Writing { .. } => {
-                let PartitionSpillState::Writing { mut writer } =
-                    std::mem::replace(&mut self.state, PartitionSpillState::Empty)
-                else {
-                    unreachable!()
-                };
-
-                let row_group_count = writer.write_run(run)?;
-
-                if row_group_count >= MAX_ROW_GROUPS_PER_FILE {
-                    let reader = writer.close(ctx)?;
-                    self.readers.push(reader);
-                } else {
-                    self.state = PartitionSpillState::Writing { writer };
-                }
-                Ok(())
-            }
-            PartitionSpillState::Reading => unreachable!("partition already closed"),
+    fn read_options(&self) -> ReadOptions {
+        ReadOptions {
+            concurrent_readers: self.runs.len().max(1),
+            ..Default::default()
         }
     }
 
-    fn take_readers(&mut self, ctx: &Arc<QueryContext>) -> Result<Vec<PartitionFileReader>> {
-        if let PartitionSpillState::Writing { writer } =
-            std::mem::replace(&mut self.state, PartitionSpillState::Reading)
-        {
-            let reader = writer.close(ctx)?;
-            self.readers.push(reader);
+    /// Writes one sorted run, one chunk per page, so it can be read back page
+    /// by page.
+    #[fastrace::trace(name = "PartitionSlot::spill_run")]
+    fn spill_run(&mut self, store: &SpillStore, run: SortedBlockIterator) -> Result<()> {
+        log::debug!(id = self.id; "spill new run");
+
+        let mut chunks = vec![];
+        for page in run {
+            check_interrupt()?;
+            let page = page?;
+            if !page.is_empty() {
+                chunks.push(store.write(vec![page])?);
+            }
         }
-        Ok(std::mem::take(&mut self.readers))
+        if !chunks.is_empty() {
+            self.runs.push(chunks);
+        }
+        Ok(())
     }
 }
 
 pub(super) struct WindowPartitionBuffer {
-    ctx: Arc<QueryContext>,
-    prefix: String,
-    writer_pool_bytes: usize,
+    store: SpillStore,
     partitions: Vec<PartitionSlot>,
     memory_settings: MemorySettings,
     min_row_group_size: usize,
@@ -303,18 +136,14 @@ pub(super) struct WindowPartitionBuffer {
 
 impl WindowPartitionBuffer {
     pub fn new(
-        ctx: Arc<QueryContext>,
-        prefix: String,
-        writer_pool_bytes: usize,
+        ctx: &Arc<QueryContext>,
         num_partitions: usize,
         sort_block_size: usize,
         memory_settings: MemorySettings,
     ) -> Result<Self> {
         let partitions = (0..num_partitions).map(PartitionSlot::new).collect();
         Ok(Self {
-            ctx,
-            prefix,
-            writer_pool_bytes,
+            store: ctx.spill_store(),
             partitions,
             memory_settings,
             min_row_group_size: 10 * 1024 * 1024,
@@ -365,7 +194,7 @@ impl WindowPartitionBuffer {
                 partition.spilled_size += written_size(&blocks);
                 let blocks = concat_data_blocks(blocks, self.sort_block_size)?;
                 let run = strategy.sort_run(blocks, spilled_size)?;
-                partition.spill_blocks(&self.ctx, &self.prefix, self.writer_pool_bytes, run)?;
+                partition.spill_run(&self.store, run)?;
                 return Ok(());
             }
 
@@ -387,7 +216,7 @@ impl WindowPartitionBuffer {
             partition.spilled_size += written_size(&blocks);
             let blocks = concat_data_blocks(blocks, self.sort_block_size)?;
             let run = strategy.sort_run(blocks, spilled_size)?;
-            partition.spill_blocks(&self.ctx, &self.prefix, self.writer_pool_bytes, run)?;
+            partition.spill_run(&self.store, run)?;
         } else {
             self.can_spill = false;
         }
@@ -407,7 +236,7 @@ impl WindowPartitionBuffer {
         let spilled = p.spilled_size;
         p.spilled_size += written_size(&blocks);
         let run = strategy.sort_run(concat_data_blocks(blocks, self.sort_block_size)?, spilled)?;
-        p.spill_blocks(&self.ctx, &self.prefix, self.writer_pool_bytes, run)
+        p.spill_run(&self.store, run)
     }
 
     pub fn restore_partition(
@@ -419,8 +248,12 @@ impl WindowPartitionBuffer {
         self.next_to_restore = self.next_to_restore.max(index + 1);
         let p = &mut self.partitions[index];
         let mut runs = Vec::new();
-        for reader in p.take_readers(&self.ctx)? {
-            runs.extend(reader.open_runs()?);
+        let options = p.read_options();
+        for run in std::mem::take(&mut p.runs) {
+            let mut reader = self.store.read(run, options);
+            runs.push(Box::new(std::iter::from_fn(move || {
+                check_interrupt().and_then(|_| reader.read()).transpose()
+            })) as SortedBlockIterator);
         }
         if let Some(bs) = p.take_blocks(None)
             && !bs.is_empty()
@@ -496,14 +329,7 @@ mod tests {
             .with_max_memory_usage(0)
             .with_spill_unit_size(64 * 1024)
             .build();
-        let mut buffer = WindowPartitionBuffer::new(
-            ctx.clone(),
-            ctx.query_id_spill_prefix(),
-            4 * 1024 * 1024,
-            1,
-            1024,
-            memory,
-        )?;
+        let mut buffer = WindowPartitionBuffer::new(&ctx, 1, 1024, memory)?;
         buffer.min_row_group_size = 1;
 
         let blocks = (0..rows as usize)
@@ -522,11 +348,9 @@ mod tests {
             buffer.add_data_block(0, block.clone());
         }
 
-        let PartitionSpillState::Writing { writer } = &buffer.partitions[0].state else {
-            panic!("partition should have spilled runs");
-        };
-        assert!(writer.runs.len() >= 3, "{:?}", writer.runs);
-        assert!(writer.runs.iter().any(|run| run.len() > 1));
+        let runs = &buffer.partitions[0].runs;
+        assert!(runs.len() >= 3, "{}", runs.len());
+        assert!(runs.iter().any(|run| run.len() > 1));
 
         let mut merged = buffer.restore(&strategy)?.unwrap();
         let mut output = Vec::new();
@@ -575,14 +399,7 @@ mod tests {
             .with_max_memory_usage(0)
             .with_spill_unit_size(spill_unit)
             .build();
-        let mut buffer = WindowPartitionBuffer::new(
-            ctx.clone(),
-            ctx.query_id_spill_prefix(),
-            4 * 1024 * 1024,
-            1,
-            1024,
-            memory,
-        )?;
+        let mut buffer = WindowPartitionBuffer::new(&ctx, 1, 1024, memory)?;
         buffer.min_row_group_size = spill_unit;
 
         let mut added = 0;
@@ -598,15 +415,9 @@ mod tests {
         assert_eq!(partition.spilled_size + buffered, added);
 
         // The partition is small: each 4 MiB run stays in one page.
-        let PartitionSpillState::Writing { writer } = &partition.state else {
-            panic!("partition should have spilled runs");
-        };
-        assert!(writer.runs.len() >= 2, "{:?}", writer.runs);
-        assert!(
-            writer.runs.iter().all(|run| run.len() == 1),
-            "{:?}",
-            writer.runs
-        );
+        let runs = &partition.runs;
+        assert!(runs.len() >= 2, "{}", runs.len());
+        assert!(runs.iter().all(|run| run.len() == 1));
 
         // Once the partition is large, the same run is split into pages of
         // the 1 MiB lower bound.
@@ -657,14 +468,7 @@ mod tests {
             .with_max_memory_usage(0)
             .with_spill_unit_size(usize::MAX)
             .build();
-        let mut buffer = WindowPartitionBuffer::new(
-            ctx.clone(),
-            ctx.query_id_spill_prefix(),
-            4 * 1024 * 1024,
-            1,
-            1024,
-            memory,
-        )?;
+        let mut buffer = WindowPartitionBuffer::new(&ctx, 1, 1024, memory)?;
         buffer.min_row_group_size = 1;
         buffer.add_data_block(0, block.clone());
         buffer.spill(&strategy)?;
